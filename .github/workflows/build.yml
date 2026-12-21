@@ -1,0 +1,15 @@
+name: Build ASI
+on: [push]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile 32-bit ASI with MinGW
+        run: |
+          choco install mingw -y --params="/Arch:i686"
+          C:\tools\mingw32\bin\g++.exe -shared -O2 G27Gearbox.cpp -o G27Gearbox.asi -ldinput8 -ldxguid -luser32
+      - uses: actions/upload-artifact@v4
+        with:
+          name: G27Gearbox
+          path: G27Gearbox.asi

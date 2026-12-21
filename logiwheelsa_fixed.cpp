@@ -76,8 +76,24 @@ namespace GTASA {
     static inline void* FindPlayerVehicle() {
         return reinterpret_cast<FindPlayerVeh_t>(ADDR_FIND_PLAYER_VEH)(-1, false);
     }
+    struct HwndFindCtx { DWORD pid; HWND hwnd; };
+    static BOOL CALLBACK EnumGameHwndProc(HWND h, LPARAM lp) {
+        auto* ctx = reinterpret_cast<HwndFindCtx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == ctx->pid && IsWindowVisible(h) && GetWindow(h, GW_OWNER) == nullptr) {
+            ctx->hwnd = h;
+            return FALSE;
+        }
+        return TRUE;
+    }
     static inline HWND GetGameHwnd() {
-        return *reinterpret_cast<HWND*>(ADDR_HWND);
+        HWND h = *reinterpret_cast<HWND*>(ADDR_HWND);
+        if (h && IsWindow(h)) return h;
+        HwndFindCtx ctx = { GetCurrentProcessId(), nullptr };
+        EnumWindows(EnumGameHwndProc, reinterpret_cast<LPARAM>(&ctx));
+        if (ctx.hwnd) return ctx.hwnd;
+        return GetForegroundWindow();
     }
     static inline bool IsPausedOrInMenu() {
         return (*reinterpret_cast<uint8_t*>(ADDR_GAME_PAUSED) != 0) ||
@@ -144,7 +160,7 @@ struct Config {
 
     // [Clutch]
     bool        clutchEnabled       = true;
-    std::string clutchAxis          = "SL0";
+    std::string clutchAxis          = "SL1";
     bool        invertClutch        = true;
     float       clutchDeadzone      = 0.05f;
     float       clutchBitePoint     = 0.35f;
@@ -159,6 +175,7 @@ struct Config {
 
     // [Gearbox] (0-based DirectInput rgbButtons[] index; -1 = unassigned)
     bool gearboxEnabled             = true;
+    bool neutralBlocksThrottle      = false;
     bool shifterWriteGameGear       = true;
     int  btnGear1                   = 8;  // Note: overlaps Camera=8 on many G27 setups; check log!
     int  btnGear2                   = 9;
@@ -270,7 +287,7 @@ static void LoadConfig() {
     g_cfg.brakeGamma          = ReadIniFloat("Pedals", "BrakeGamma", 1.0f);
 
     g_cfg.clutchEnabled       = ReadIniBool("Clutch", "Enabled", true);
-    g_cfg.clutchAxis          = ReadIniStr("Clutch", "Axis", "SL0");
+    g_cfg.clutchAxis          = ReadIniStr("Clutch", "Axis", "SL1");
     g_cfg.invertClutch        = ReadIniBool("Clutch", "Invert", true);
     g_cfg.clutchDeadzone      = ReadIniFloat("Clutch", "Deadzone", 0.05f);
     g_cfg.clutchBitePoint     = ReadIniFloat("Clutch", "BitePoint", 0.35f);
@@ -283,6 +300,7 @@ static void LoadConfig() {
     g_cfg.btnCamera           = ParseButtonToken(ReadIniStr("Buttons", "Camera", "8"), 8);
 
     g_cfg.gearboxEnabled        = ReadIniBool("Gearbox", "Enabled", true);
+    g_cfg.neutralBlocksThrottle = ReadIniBool("Gearbox", "NeutralBlocksThrottle", false);
     g_cfg.shifterWriteGameGear  = ReadIniBool("Gearbox", "WriteGameGear", true);
     g_cfg.btnGear1              = ReadIniInt("Gearbox", "Gear1Button", 8);
     g_cfg.btnGear2              = ReadIniInt("Gearbox", "Gear2Button", 9);
@@ -577,7 +595,7 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
 
     // Debug hotkey toggles the stepped FFB self-test
     bool keyDown = (GetAsyncKeyState(g_cfg.ffbTestHotkeyVK) & 0x8000) != 0;
-    if (keyDown && !g_prevTestKey) {
+    if (keyDown && !g_prevTestKey && !g_ffbTestRunning) {
         g_ffbTestRunning = true;
         g_ffbTestStart   = GetTickCount();
         LogMsg("FFB DEBUG TEST started (Hotkey VK=0x%X).", g_cfg.ffbTestHotkeyVK);
@@ -810,7 +828,7 @@ static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
     int16_t gameVal = orig_GetAccelerate(thisPtr);
     if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
         // Hold throttle to 0 while in Neutral when gearbox is active (sim-lite free rev only!)
-        float thr = (g_cfg.gearboxEnabled && g_currentGear == 0) ? 0.0f : g_telemetry.throttle;
+        float thr = (g_cfg.gearboxEnabled && g_cfg.neutralBlocksThrottle && g_currentGear == 0) ? 0.0f : g_telemetry.throttle;
         // Reverse gear maps throttle to GTA reverse (brake pedal) inside Hook_GetBrake
         if (g_cfg.gearboxEnabled && g_currentGear == -1) thr = 0.0f;
         int16_t wheelVal = static_cast<int16_t>(thr * 255.0f);

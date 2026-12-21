@@ -1,19 +1,35 @@
-name: Build ASI
-on: [push]
+name: Build LogiWheelSA ASI
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
 jobs:
   build:
     runs-on: windows-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Win32 / x86)
+        run: cmake -B build -A Win32 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Build Release ASI
+        run: cmake --build build --config Release
+
+      - name: Collect release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/Release/LogiWheelSA.asi dist/LogiWheelSA.asi
+          if (Test-Path LogiWheelSA.ini) {
+            Copy-Item LogiWheelSA.ini dist/LogiWheelSA.ini
+          }
+
+      - name: Upload LogiWheelSA artifact
+        uses: actions/upload-artifact@v4
         with:
-          msystem: MINGW32
-          update: true
-          install: mingw-w64-i686-gcc
-      - name: Compile 32-bit ASI
-        shell: msys2 {0}
-        run: g++ -shared -O2 G27Gearbox.cpp -o G27Gearbox.asi -ldinput8 -ldxguid -luser32
-      - uses: actions/upload-artifact@v4
-        with:
-          name: G27Gearbox
-          path: G27Gearbox.asi
+          name: LogiWheelSA-Win32
+          path: dist/

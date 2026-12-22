@@ -1,64 +1,15 @@
 // ============================================================================
-// HANDOFF NOTES FOR NEXT GEMINI INSTANCE (READ FIRST - ZERO HALLUCINATION)
+// LogiWheelSA - GTA SA 1.0 US Steering Wheel ASI Mod (Logitech G27)
 // ============================================================================
-// STANDING USER RULE: Start every reply with "Kirk".
-// BUILD REPO: GitHub Actions on public repo Bignoob669/gta-sa-gearbox
-//   Workflow: windows-latest, -A Win32 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", Release.
-//   CMakeLists.txt compiles MinHook v1.3.3 C sources directly + links d3d9.
-//
-// VERIFIED GAME & HARDWARE:
-//   - GTA SA 1.0 US (0x401000=0x16197BE9, 0x82457C=0x94BF)
-//   - Path: C:\GAME\Steam\steamapps\common\Grand Theft Auto San Andreas\
-//   - Wheel: Logitech G27 Racing Wheel USB (DirectInput 8)
-//     * Steer:    X axis   (-32768..32767)
-//     * Throttle: Y axis   (32767 released -> -32768 floored, Invert=1)
-//     * Brake:    RZ axis  (32767 released -> -32768 floored, Invert=1)
-//     * Clutch:   SL1 (S1) (32767 released -> -32768 floored, Invert=1; S0 stays 0)
-//     * Shifter (0-based DirectInput rgbButtons[]):
-//       8 = Camera ('V'), 9-14 = Gears 1-6, 15 = Reverse, Horn = NONE
-//
-// VERIFIED WORKING (confirmed by LogiWheelSA.log @ 03:45:03):
-//   - SetCooperativeLevel(hwnd=0x00320AD2, DISCL_EXCLUSIVE|DISCL_FOREGROUND) hr=0x00000000
-//   - D3D9 EndScene HUD hook (vtable[42] on *(IDirect3DDevice9**)0xC97C28) renders cleanly
-//   - FFB CreateEffect(Spring/Damper/ConstantForce/Sine) hr=0x00000000, F10 test turns wheel
-//   - Gear/pedal/clutch axis reading + speed readout (CPhysical::m_vecMoveSpeed 0x44 * 180)
-//   - [03:45:38.927] DIRECT WRITE HIT: steerRad=-0.02 gas=0.12 brk=0.00
-//
-// PROVEN ROOT CAUSE WHY CAR IGNORES WHEEL/CLUTCH/GEAR CAPS (FROM 03:45:03 LOG):
-//   1. CPad hooks (0x53FB80 GetSteeringLR, 0x5403F0 GetAccelerate, 0x540080 GetBrake)
-//      are NEVER HIT during gameplay on this setup (0 hits across all logs).
-//   2. Writing CVehicle::m_fSteerAngle (0x494), m_fGasPedal (0x49C), m_fBreakPedal (0x4A0)
-//      inside CPad::UpdatePads (0x541DD0) runs TOO EARLY in the frame.
-//      Immediately after UpdatePads() returns, CAutomobile::ProcessControl() calls
-//      ProcessControlInputs(), which reads the keyboard/pad and OVERWRITES those 3 floats.
-//   3. Log proof:
-//      - 03:45:25-38: gear=0 gas=0.00, yet speed climbs 0 -> 90.4 km/h (keyboard W wins).
-//      - 03:45:41-43: gear=1 thr=1.00 gas=1.00 steer=-1.00, yet speed stays 0.0 km/h.
-//      - 03:45:56-00: gear=2 spd=87.1/85 gas=0.00, yet speed climbs to 97.0 km/h.
-//      - 03:46:18:    clu=0.61 gas=0.00, yet speed climbs 68.0 -> 74.5 km/h.
-//
-// USER DEMANDS / REQUIREMENTS:
-//   1. Wheel steering, throttle, brake must actually control the car in-game.
-//   2. Neutral (gear=0) must block ALL acceleration (even if pressing keyboard W).
-//   3. Clutch MUST be pressed to shift into gears 1-6 or R (RequireClutch=1).
-//   4. Pressing clutch past BitePoint (0.35) must void ALL acceleration (forward & reverse).
-//   5. Real per-gear speed caps (Gear1MaxKmh..Gear6MaxKmh, ReverseMaxKmh) must actually stop accel.
-//   6. NO unsafe writes to CVehicle::m_nCurrentGear (0x4B4) - that crashed on Reverse (btn 15).
-//      Use negative m_fGasPedal for Reverse.
-//   7. Dynamic FFB like the original mod (smashing lamps/walls kicks wheel + rumble; cornering pull).
-//      Works even when driving with WASD (reads live CVehicle velocity delta & steer angle).
-//   8. Built-in D3D9 HUD, logging, INI config, F10 FFB test, arcade feel (no complex RPM physics yet).
-//   9. To save credits: do NOT regenerate full .cpp every reply; only update when requested.
-//
-// EXACT NEXT FIX FOR NEXT INSTANCE:
-//   - Do NOT write CVehicle controls inside CPad::UpdatePads().
-//   - Instead, hook CAutomobile::ProcessControlInputs (verified 1.0 US address from original
-//     Hex-Rays dump or plugin-sdk) OR hook CAutomobile::ProcessControl and overwrite
-//     m_fSteerAngle (0x494), m_fGasPedal (0x49C), m_fBreakPedal (0x4A0) RIGHT AFTER
-//     ProcessControlInputs() completes (before ProcessCarWheelPair() applies physics).
-//   - Also verify whether CPad::NewState fields should be zeroed for steering/gas/brake when
-//     wheel control is active so keyboard W doesn't fight the wheel or bypass Neutral/Clutch/Caps.
-//   - DO NOT invent/guess unverified GTA SA hex addresses.
+// Build: GitHub Actions (Bignoob669/gta-sa-gearbox), Release Win32
+// Features in this build:
+//   - Cars-only filter (CVehicle::m_nVehicleSubClass 0x594: Automobile & Monster Truck)
+//   - Built-in Vice City camera lock (CCamera::Restore 0x50B930, F9 toggle)
+//   - Engine ignition (G27 Profiler Button 4 -> rgbButtons[3]) & realistic stalling
+//   - Drivetrain-aware clutch kick (RWD / AWD / FWD from handling.cfg driveType)
+//   - Handling-driven gear counts & gear speed caps (m_pHandlingData 0x384)
+//   - Dynamic FFB (impact jolt + rumble + speed-scaled self-aligning pull)
+//   - Initial D Arcade-style smooth D3D9 HUD (circular RPM, KM/H, C/B/T bars, H-gate)
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -104,6 +55,11 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_EXIT_VEH          = 0x5400D0; // __thiscall bool(void*)
     static constexpr uintptr_t ADDR_EXIT_VEH_JUSTDOWN = 0x540120; // __thiscall bool(void*)
 
+    // Camera (plugin-sdk verified for 1.0 US)
+    static constexpr uintptr_t ADDR_THE_CAMERA        = 0xB6F028; // CCamera TheCamera
+    static constexpr uintptr_t ADDR_CAM_RESTORE       = 0x50B930; // CCamera::Restore() __thiscall
+    static constexpr uintptr_t ADDR_CAM_RESTORE_JUMP  = 0x50BAB0; // CCamera::RestoreWithJumpCut() __thiscall
+
     static constexpr uintptr_t ADDR_HWND_PS           = 0xC17054;
     static constexpr uintptr_t ADDR_D3D_HWND          = 0xC97C1C; // DirectX HWND copy
     static constexpr uintptr_t ADDR_D3D_DEVICE        = 0xC97C28; // IDirect3DDevice9**
@@ -113,24 +69,39 @@ namespace GTASA {
 
     // CVehicle / CPhysical offsets (plugin-sdk verified for 1.0 US)
     static constexpr uintptr_t VEH_MOVE_SPEED         = 0x44;     // CVector (float x, y, z)
+    static constexpr uintptr_t VEH_TURN_SPEED         = 0x50;     // CVector (float x, y, z) angular velocity
     static constexpr uintptr_t VEH_STEER_ANGLE        = 0x494;    // float (radians; + = left, - = right)
     static constexpr uintptr_t VEH_GAS_PEDAL          = 0x49C;    // float (-1.0 reverse .. +1.0 forward)
     static constexpr uintptr_t VEH_BRAKE_PEDAL        = 0x4A0;    // float (0.0 .. 1.0)
     static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;    // tHandlingData* (plugin-sdk verified)
-    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData (0x30 + 0x58 = 0x88 max vel)
+    static constexpr uintptr_t VEH_SUBCLASS           = 0x594;    // uint32_t m_nVehicleSubClass (0=Auto, 1=MonsterTruck)
+    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData
     static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x48;     // char 'F', 'R', '4'
     static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x49;     // char 'P', 'D', 'E'
     static constexpr uintptr_t TRANS_NUM_GEARS        = 0x4A;     // uint8_t (1..6)
     static constexpr uintptr_t TRANS_MAX_GEAR_VEL     = 0x58;     // float (0x30+0x58=0x88)
 
+    // eVehicleType subclass values
+    static constexpr uint32_t VEHICLE_AUTOMOBILE      = 0;
+    static constexpr uint32_t VEHICLE_MTRUCK          = 1;
+
     using GetPad_t        = void* (__cdecl*)(int padNum);
     using FindPlayerVeh_t = void* (__cdecl*)(int playerId, bool bIncludeRemote);
+    using CamVoidFn_t     = void  (__thiscall*)(void* thisPtr);
 
     static inline void* GetPad0() {
         return reinterpret_cast<GetPad_t>(ADDR_CPAD_GETPAD)(0);
     }
     static inline void* FindPlayerVehicle() {
         return reinterpret_cast<FindPlayerVeh_t>(ADDR_FIND_PLAYER_VEH)(-1, false);
+    }
+    static inline bool IsSupportedCar(void* veh) {
+        if (!veh) return false;
+        uint32_t sub = *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(veh) + VEH_SUBCLASS);
+        return (sub == VEHICLE_AUTOMOBILE || sub == VEHICLE_MTRUCK);
+    }
+    static inline void RestoreCameraBehindVehicle() {
+        reinterpret_cast<CamVoidFn_t>(ADDR_CAM_RESTORE)(reinterpret_cast<void*>(ADDR_THE_CAMERA));
     }
     static inline IDirect3DDevice9* GetD3DDevice() {
         return *reinterpret_cast<IDirect3DDevice9**>(ADDR_D3D_DEVICE);
@@ -168,10 +139,14 @@ namespace GTASA {
 // ============================================================================
 struct WheelTelemetry {
     bool  deviceReady;
-    bool  inVehicle;
+    bool  inVehicle;    // True ONLY when inside a supported car (not heli/bike/boat/plane/train)
+    bool  engineOn;
+    bool  engineStalled;
+    bool  camLockActive;
+    char  driveType;    // 'R', '4', 'F'
     float steer;        // -1.0 (left) .. +1.0 (right)
     float throttle;     //  0.0 ..  1.0 (raw pedal)
-    float appliedGas;   // -1.0 ..  1.0 (after gearbox / speed cap)
+    float appliedGas;   // -1.0 ..  1.0 (after gearbox / speed cap / ignition)
     float brake;        //  0.0 ..  1.0 (raw pedal)
     float appliedBrake; //  0.0 ..  1.0 (softened + anti-reverse at stop)
     float clutch;       //  0.0 ..  1.0
@@ -182,6 +157,7 @@ struct WheelTelemetry {
     float rpmNorm;      // 0.0 .. 1.0 arcade tachometer
     bool  hitLimiter;
     bool  ffbTestActive;
+    bool  clutchKickActive;
 };
 
 static WheelTelemetry g_telemetry = {};
@@ -207,7 +183,7 @@ struct Config {
     float       wheelRotation         = 900.0f;
     float       fullLockDegrees       = 360.0f;
     float       steerLinearity        = 1.0f;
-    float       maxSteerAngleRad      = 0.61f; // ~35 deg wheel lock in GTA
+    float       maxSteerAngleRad      = 0.61f;
 
     std::string throttleAxis          = "Y";
     std::string brakeAxis             = "RZ";
@@ -228,16 +204,17 @@ struct Config {
     int btnHandbrake                  = 0;
     int btnHorn                       = -1;
     int btnFireNitro                  = 2;
-    int btnEnterExit                  = 3;
+    int btnEnterExit                  = -1;
     int btnHydraulics                 = 1;
     int btnCamera                     = -1;
 
     bool  gearboxEnabled              = true;
-    bool  directVehicleWrite          = true; // Direct CVehicle::m_fSteerAngle/Gas/Brake injection
+    bool  directVehicleWrite          = true;
     bool  neutralBlocksThrottle       = true;
     bool  requireClutchForShift       = true;
     bool  blockNativeJoystickAxes     = true;
     bool  lockCarCamera               = true;
+    int   cameraLockToggleVK          = VK_F9; // 120
     int   btnGear1                    = 8;
     int   btnGear2                    = 9;
     int   btnGear3                    = 10;
@@ -247,6 +224,18 @@ struct Config {
     int   btnGearReverse              = 14;
     float gearMaxKmh[7]               = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
     float reverseMaxKmh               = 35.0f;
+
+    // Engine ignition & stalling
+    bool  requireIgnition             = true;
+    int   btnIgnition                 = 3;    // Button 4 in Logitech G27 Profiler (0-based = 3)
+    bool  requireNeutralOrClutchStart = true;
+    bool  enableStalling              = true;
+    float stallSpeedKmh               = 4.0f;
+
+    // Clutch kick
+    bool  clutchKickEnabled           = true;
+    float clutchKickStrength          = 1.0f;
+    float clutchKickYawStrength       = 0.035f;
 
     bool  ffbEnabled                  = true;
     bool  exclusiveMode               = true;
@@ -317,6 +306,8 @@ static int ParseButtonToken(const std::string& tok, int defVal) {
     return atoi(tok.c_str());
 }
 
+static bool g_camLockActive = true;
+
 static void LoadConfig() {
     g_cfg.enabled               = ReadIniBool("General", "Enabled", true);
     g_cfg.log                   = ReadIniBool("General", "Log", true);
@@ -352,7 +343,7 @@ static void LoadConfig() {
     g_cfg.btnHandbrake          = ParseButtonToken(ReadIniStr("Buttons", "Handbrake", "0"), 0);
     g_cfg.btnHorn               = ParseButtonToken(ReadIniStr("Buttons", "Horn", "NONE"), -1);
     g_cfg.btnFireNitro          = ParseButtonToken(ReadIniStr("Buttons", "FireNitro", "2"), 2);
-    g_cfg.btnEnterExit          = ParseButtonToken(ReadIniStr("Buttons", "EnterExit", "3"), 3);
+    g_cfg.btnEnterExit          = ParseButtonToken(ReadIniStr("Buttons", "EnterExit", "NONE"), -1);
     g_cfg.btnHydraulics         = ParseButtonToken(ReadIniStr("Buttons", "Hydraulics", "1"), 1);
     g_cfg.btnCamera             = ParseButtonToken(ReadIniStr("Buttons", "Camera", "NONE"), -1);
 
@@ -362,6 +353,7 @@ static void LoadConfig() {
     g_cfg.requireClutchForShift = ReadIniBool("Gearbox", "RequireClutch", true);
     g_cfg.blockNativeJoystickAxes = ReadIniBool("Gearbox", "BlockNativeJoystickAxes", true);
     g_cfg.lockCarCamera           = ReadIniBool("Gearbox", "LockCarCamera", true);
+    g_cfg.cameraLockToggleVK      = ReadIniInt("Gearbox", "CameraLockToggleVK", VK_F9);
     g_cfg.btnGear1              = ReadIniInt("Gearbox", "Gear1Button", 8);
     g_cfg.btnGear2              = ReadIniInt("Gearbox", "Gear2Button", 9);
     g_cfg.btnGear3              = ReadIniInt("Gearbox", "Gear3Button", 10);
@@ -377,6 +369,16 @@ static void LoadConfig() {
     g_cfg.gearMaxKmh[6]         = ReadIniFloat("Gearbox", "Gear6MaxKmh", 250.0f);
     g_cfg.reverseMaxKmh         = ReadIniFloat("Gearbox", "ReverseMaxKmh", 35.0f);
 
+    g_cfg.requireIgnition             = ReadIniBool("Engine", "RequireIgnition", true);
+    g_cfg.btnIgnition                 = ParseButtonToken(ReadIniStr("Engine", "IgnitionButton", "3"), 3);
+    g_cfg.requireNeutralOrClutchStart = ReadIniBool("Engine", "RequireNeutralOrClutchToStart", true);
+    g_cfg.enableStalling              = ReadIniBool("Engine", "EnableStalling", true);
+    g_cfg.stallSpeedKmh               = ReadIniFloat("Engine", "StallSpeedKmh", 4.0f);
+
+    g_cfg.clutchKickEnabled     = ReadIniBool("ClutchKick", "Enabled", true);
+    g_cfg.clutchKickStrength    = ReadIniFloat("ClutchKick", "Strength", 1.0f);
+    g_cfg.clutchKickYawStrength = ReadIniFloat("ClutchKick", "YawStrength", 0.035f);
+
     g_cfg.ffbEnabled            = ReadIniBool("ForceFeedback", "Enabled", true);
     g_cfg.exclusiveMode         = ReadIniBool("ForceFeedback", "ExclusiveMode", true);
     g_cfg.ffbStrength           = ReadIniInt("ForceFeedback", "Strength", 100);
@@ -391,6 +393,8 @@ static void LoadConfig() {
     g_cfg.hudScale              = ReadIniFloat("HUD", "Scale", 1.0f);
 
     g_cfg.ffbTestHotkeyVK       = ReadIniInt("Debug", "FFBTestHotkeyVK", VK_F10);
+
+    g_camLockActive = g_cfg.lockCarCamera;
 }
 
 // ============================================================================
@@ -410,6 +414,7 @@ static DWORD                g_lastAxisLog = 0;
 static bool                 g_ffbTestRunning = false;
 static DWORD                g_ffbTestStart   = 0;
 static bool                 g_prevTestKey    = false;
+static bool                 g_prevCamLockKey = false;
 
 static void ReleaseFFB() {
     if (g_fxSpring)   { g_fxSpring->Release();   g_fxSpring   = nullptr; }
@@ -629,7 +634,7 @@ static void TriggerRumble(DWORD mag, DWORD durationMs) {
     g_fxRumble->SetParameters(&eff, DIEP_DURATION | DIEP_TYPESPECIFICPARAMS | DIEP_START);
 }
 
-static void UpdateFFB(bool inVehicle, float speedKmh) {
+static void UpdateFFB(bool inCar, float speedKmh) {
     if (!g_cfg.ffbEnabled || !g_wheel) return;
 
     bool keyDown = (GetAsyncKeyState(g_cfg.ffbTestHotkeyVK) & 0x8000) != 0;
@@ -651,11 +656,10 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
         return;
     }
 
-    float baseSpring = inVehicle
+    float baseSpring = inCar
         ? (g_cfg.ffbCentering + std::min(1.0f, speedKmh / 140.0f) * g_cfg.ffbCenteringSpeedGain)
         : static_cast<float>(g_cfg.ffbOnFootCentering);
 
-    // Dynamic FFB from live CVehicle velocity (works with BOTH wheel and WASD)
     static bool  s_hasPrevVel   = false;
     static float s_prevVx       = 0.0f;
     static float s_prevVy       = 0.0f;
@@ -672,9 +676,9 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
     float constForce = 0.0f;
     float strengthScale = std::clamp(static_cast<float>(g_cfg.ffbStrength) / 100.0f, 0.0f, 2.0f);
 
-    if (inVehicle && g_telemetry.inVehicle) {
+    if (inCar) {
         void* veh = GTASA::FindPlayerVehicle();
-        if (veh) {
+        if (veh && GTASA::IsSupportedCar(veh)) {
             uintptr_t v = reinterpret_cast<uintptr_t>(veh);
             float vx = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 0);
             float vy = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 4);
@@ -685,18 +689,14 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
                 float dvx = vx - s_prevVx;
                 float dvy = vy - s_prevVy;
                 float dvz = vz - s_prevVz;
-                float dvMag = sqrtf(dvx * dvx + dvy * dvy + dvz * dvz) * 180.0f; // km/h delta
+                float dvMag = sqrtf(dvx * dvx + dvy * dvy + dvz * dvz) * 180.0f;
                 float dSpeed = s_prevSpeedKmh - speedKmh;
 
-                // Impact / lamp-smash jolt & rumble
                 if (dvMag > 8.0f || dSpeed > 7.0f) {
                     float impact = std::min(1.0f, std::max(dvMag, dSpeed) / 35.0f);
-                    // Direction sign from horizontal velocity delta
                     float sign = (dvx * vy - dvy * vx >= 0.0f) ? 1.0f : -1.0f;
                     float kick = sign * impact * 8500.0f * strengthScale;
-                    if (fabsf(kick) > fabsf(s_impactForce)) {
-                        s_impactForce = kick;
-                    }
+                    if (fabsf(kick) > fabsf(s_impactForce)) s_impactForce = kick;
                     if (now - s_lastRumbleMs > 120) {
                         TriggerRumble(static_cast<DWORD>(std::clamp(impact * 8000.0f * strengthScale, 1500.0f, 9500.0f)),
                                       static_cast<DWORD>(100 + impact * 220.0f));
@@ -711,7 +711,6 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
             s_prevSpeedKmh = speedKmh;
             s_hasPrevVel = true;
 
-            // Cornering / self-aligning pull proportional to speed and actual wheel steer angle
             float speedFactor = std::min(1.0f, speedKmh / 100.0f);
             float alignPull = steerRad * speedFactor * 4200.0f * strengthScale;
             constForce += alignPull;
@@ -721,7 +720,6 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
         s_impactForce = 0.0f;
     }
 
-    // Smoothly decay impact kick so wheel snaps and recovers naturally
     s_impactForce *= powf(0.08f, dt);
     if (fabsf(s_impactForce) < 50.0f) s_impactForce = 0.0f;
     constForce += s_impactForce;
@@ -732,11 +730,16 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
 }
 
 // ============================================================================
-// Safe Manual Gearbox (NO unsafe writes to m_nCurrentGear 0x4B4!)
+// Safe Manual Gearbox, Ignition/Stalling & Drivetrain-Aware Clutch Kick
+// (NO unsafe writes to m_nCurrentGear 0x4B4!)
 // ============================================================================
-static int   g_currentGear   = 0;
-static int   g_carMaxGears   = 6;
-static void* g_lastVehPtr    = nullptr;
+static int   g_currentGear    = 0;
+static int   g_carMaxGears    = 6;
+static char  g_carDriveType   = 'R';
+static void* g_lastVehPtr     = nullptr;
+static void* g_lastAnyVehPtr  = nullptr;
+static bool  g_engineOn       = false;
+static bool  g_engineStalled  = false;
 static float g_carGearCaps[7] = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
 
 // Higher gears accelerate slower (real-world torque multiplication curve)
@@ -747,13 +750,21 @@ static void RefreshVehicleHandling(void* veh) {
     if (!veh) {
         g_lastVehPtr = nullptr;
         g_carMaxGears = 6;
+        g_carDriveType = 'R';
+        g_engineOn = !g_cfg.requireIgnition;
+        g_engineStalled = false;
         return;
     }
     if (veh == g_lastVehPtr) return;
     g_lastVehPtr = veh;
 
+    // Entering a new car: reset engine ignition state & stall flag
+    g_engineOn = !g_cfg.requireIgnition;
+    g_engineStalled = false;
+
     // Reset defaults from INI
     g_carMaxGears = 6;
+    g_carDriveType = 'R';
     for (int i = 1; i <= 6; ++i) g_carGearCaps[i] = g_cfg.gearMaxKmh[i];
 
     uintptr_t v = reinterpret_cast<uintptr_t>(veh);
@@ -770,20 +781,14 @@ static void RefreshVehicleHandling(void* veh) {
 
     if (validDrive && validEngine && nGears >= 1 && nGears <= 6) {
         g_carMaxGears = static_cast<int>(nGears);
-        // In GTA SA cTransmission: m_aGears[0] = Reverse, m_aGears[1..nGears] = Forward 1..N (12 bytes each)
+        g_carDriveType = driveType;
         float revRaw = *reinterpret_cast<float*>(trans + 0);
         float revKmh = fabsf(revRaw) * 180.0f;
-        if (revKmh >= 12.0f && revKmh <= 90.0f) {
-            g_carGearCaps[0] = revKmh;
-        } else {
-            g_carGearCaps[0] = g_cfg.reverseMaxKmh;
-        }
+        g_carGearCaps[0] = (revKmh >= 12.0f && revKmh <= 90.0f) ? revKmh : g_cfg.reverseMaxKmh;
         for (int g = 1; g <= g_carMaxGears; ++g) {
             float gearMaxRaw = *reinterpret_cast<float*>(trans + g * 12);
             float gearKmh = gearMaxRaw * 180.0f;
-            if (gearKmh >= 18.0f && gearKmh <= 320.0f) {
-                g_carGearCaps[g] = gearKmh;
-            }
+            if (gearKmh >= 18.0f && gearKmh <= 320.0f) g_carGearCaps[g] = gearKmh;
         }
         LogMsg("Handling loaded: drive=%c eng=%c gears=%d | R=%.0f 1=%.0f 2=%.0f 3=%.0f 4=%.0f 5=%.0f 6=%.0f",
                driveType, engineType, g_carMaxGears,
@@ -794,14 +799,28 @@ static void RefreshVehicleHandling(void* veh) {
                static_cast<unsigned char>(driveType), static_cast<unsigned char>(engineType), nGears);
     }
 
-    // Clamp current gear if user hopped into a car with fewer gears
     if (g_currentGear > g_carMaxGears) g_currentGear = 0;
 }
 
 static void UpdateGearboxAndVehicle(void* veh) {
+    static DWORD s_lastTick = 0;
+    DWORD now = GetTickCount();
+    float dt = (s_lastTick > 0) ? std::clamp((now - s_lastTick) / 1000.0f, 0.004f, 0.1f) : 0.016f;
+    s_lastTick = now;
+
     RefreshVehicleHandling(veh);
     g_telemetry.maxGears = g_carMaxGears;
+    g_telemetry.driveType = g_carDriveType;
 
+    // Only run manual gearbox/ignition/stall/clutch-kick when inside a supported car
+    if (!veh || !g_telemetry.inVehicle) {
+        g_telemetry.appliedGas = 0.0f;
+        g_telemetry.appliedBrake = 0.0f;
+        g_telemetry.clutchKickActive = false;
+        return;
+    }
+
+    // Read current shifter gear
     if (g_cfg.gearboxEnabled) {
         int desiredGear = 0;
         if      (IsButtonDown(g_cfg.btnGear1))       desiredGear = 1;
@@ -812,10 +831,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         else if (IsButtonDown(g_cfg.btnGear6))       desiredGear = 6;
         else if (IsButtonDown(g_cfg.btnGearReverse)) desiredGear = -1;
 
-        // If car doesn't have gear 5/6 (e.g. 4-speed Bobcat), clamp shift to top available gear (4)
-        if (desiredGear > g_carMaxGears) {
-            desiredGear = g_carMaxGears;
-        }
+        if (desiredGear > g_carMaxGears) desiredGear = g_carMaxGears;
 
         bool clutchAllows = !g_cfg.requireClutchForShift || (g_telemetry.clutch > g_cfg.clutchBitePoint);
         if (desiredGear != g_currentGear && (clutchAllows || desiredGear == 0)) {
@@ -833,17 +849,38 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.gear = g_currentGear;
 
     // Speed from CPhysical::m_vecMoveSpeed
-    float speedKmh = 0.0f;
-    if (veh) {
-        uintptr_t v = reinterpret_cast<uintptr_t>(veh);
-        float vx = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 0);
-        float vy = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 4);
-        float vz = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 8);
-        speedKmh = sqrtf(vx * vx + vy * vy + vz * vz) * 180.0f;
-    }
+    uintptr_t v = reinterpret_cast<uintptr_t>(veh);
+    float vx = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 0);
+    float vy = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 4);
+    float vz = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 8);
+    float speedKmh = sqrtf(vx * vx + vy * vy + vz * vz) * 180.0f;
     g_telemetry.speedKmh = speedKmh;
 
-    // Compute gear top speed & applied gas (with real speed limiter per gear!)
+    bool clutchPressed = g_cfg.clutchEnabled && (g_telemetry.clutch > g_cfg.clutchBitePoint);
+
+    // Engine ignition button (G27 Profiler Button 4 = DirectInput rgbButtons[3])
+    if (g_cfg.btnIgnition >= 0 && IsButtonJustPressed(g_cfg.btnIgnition)) {
+        if (!g_engineOn) {
+            bool canStart = !g_cfg.requireNeutralOrClutchStart || (g_currentGear == 0) || clutchPressed;
+            if (canStart) {
+                g_engineOn = true;
+                g_engineStalled = false;
+                if (g_cfg.ffbEnabled) TriggerRumble(3500, 180);
+                LogMsg("Engine STARTED (btn=%d gear=%d clu=%.2f)", g_cfg.btnIgnition, g_currentGear, g_telemetry.clutch);
+            } else {
+                LogMsg("Ignition blocked: shift to Neutral or press clutch.");
+            }
+        } else {
+            g_engineOn = false;
+            g_engineStalled = false;
+            LogMsg("Engine STOPPED (btn=%d)", g_cfg.btnIgnition);
+        }
+    }
+
+    // Engine RPM & stalling logic
+    static float s_rpmNorm = 0.08f;
+    static float s_stallAccum = 0.0f;
+
     float gearMax = 0.0f;
     float gas = g_telemetry.throttle;
     bool hitLimit = false;
@@ -858,7 +895,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 gas = 0.0f;
                 hitLimit = true;
             } else {
-                // Negative m_fGasPedal = smooth reverse in GTA SA (scaled for torque)
                 gas = -g_telemetry.throttle * kReverseTorque;
             }
         } else if (g_currentGear >= 1 && g_currentGear <= 6) {
@@ -867,9 +903,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 gas = 0.0f;
                 hitLimit = true;
             } else {
-                // Real torque scaling: lower gears pull harder, higher gears accelerate slower
                 float tq = kGearTorque[g_currentGear];
-                // Bog-down penalty when launching in too high a gear (3rd..6th at low speed)
                 if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) {
                     tq *= 0.45f;
                 }
@@ -878,39 +912,116 @@ static void UpdateGearboxAndVehicle(void* veh) {
         }
     }
 
-    // Holding clutch down disconnects power from wheels
-    if (g_cfg.clutchEnabled && g_telemetry.clutch > g_cfg.clutchBitePoint) {
+    if (clutchPressed) gas = 0.0f;
+
+    // Stall check (only when engine is running, gearbox active, in gear, clutch engaged)
+    if (g_engineOn && g_cfg.enableStalling && g_cfg.gearboxEnabled && g_currentGear != 0 && !clutchPressed) {
+        bool launchStall = (speedKmh < g_cfg.stallSpeedKmh && g_telemetry.throttle < 0.22f && s_rpmNorm < 0.22f);
+        bool highGearBog = (g_currentGear >= 3 && speedKmh < 8.0f && g_telemetry.throttle < 0.35f);
+        if (launchStall || highGearBog) {
+            s_stallAccum += dt * (highGearBog ? 1.8f : 1.0f);
+            if (s_stallAccum >= 0.35f) {
+                g_engineOn = false;
+                g_engineStalled = true;
+                s_stallAccum = 0.0f;
+                if (g_cfg.ffbEnabled) TriggerRumble(7500, 260);
+                LogMsg("Engine STALLED in gear %d (spd=%.1f thr=%.2f)", g_currentGear, speedKmh, g_telemetry.throttle);
+            }
+        } else {
+            s_stallAccum = std::max(0.0f, s_stallAccum - dt * 2.0f);
+        }
+    } else {
+        s_stallAccum = 0.0f;
+    }
+
+    // Engine off / stalled blocks throttle completely
+    if (!g_engineOn) {
         gas = 0.0f;
     }
 
-    // Smooth arcade RPM (0..1): tracks speed/gearMax in gear, free-revs in Neutral or clutch pressed
-    static float s_rpmNorm = 0.08f;
-    float targetRpm = 0.08f;
-    bool freeRev = (g_currentGear == 0) || (g_cfg.clutchEnabled && g_telemetry.clutch > g_cfg.clutchBitePoint);
-    if (freeRev) {
-        targetRpm = 0.08f + g_telemetry.throttle * 0.87f;
-    } else if (gearMax > 1.0f) {
-        targetRpm = 0.12f + std::clamp(speedKmh / gearMax, 0.0f, 1.0f) * 0.85f;
+    // Smooth arcade RPM
+    float targetRpm = 0.0f;
+    if (g_engineOn) {
+        bool freeRev = (g_currentGear == 0) || clutchPressed;
+        if (freeRev) {
+            targetRpm = 0.08f + g_telemetry.throttle * 0.87f;
+        } else if (gearMax > 1.0f) {
+            targetRpm = 0.12f + std::clamp(speedKmh / gearMax, 0.0f, 1.0f) * 0.85f;
+        } else {
+            targetRpm = 0.08f;
+        }
     }
     float rpmLerp = (targetRpm > s_rpmNorm) ? 0.18f : 0.10f;
     s_rpmNorm += (targetRpm - s_rpmNorm) * rpmLerp;
     g_telemetry.rpmNorm = std::clamp(s_rpmNorm, 0.0f, 1.0f);
 
-    // Realistic softer brake (keeps more momentum) + prevent brake pedal from reversing unless in R!
-    float brkOut = std::clamp(g_telemetry.brake * g_cfg.brakeStrength, 0.0f, 1.0f);
-    if (g_cfg.gearboxEnabled && g_currentGear != -1 && speedKmh < 3.0f) {
-        brkOut = 0.0f; // prevent GTA SA from auto-reversing when stopped and holding brake
+    // Drivetrain-aware Clutch Kick (RWD / AWD / FWD from handling.cfg)
+    static bool  s_wasClutchDown   = false;
+    static float s_peakClutchRpm   = 0.0f;
+    static float s_kickTimer       = 0.0f;
+    static float s_kickStrength    = 0.0f;
+
+    if (g_cfg.clutchKickEnabled && g_cfg.clutchEnabled && g_engineOn) {
+        if (clutchPressed) {
+            s_wasClutchDown = true;
+            if (g_telemetry.rpmNorm > s_peakClutchRpm) s_peakClutchRpm = g_telemetry.rpmNorm;
+        } else if (s_wasClutchDown && g_telemetry.clutch < g_cfg.clutchBitePoint * 0.7f) {
+            if (g_currentGear >= 1 && g_currentGear <= 3 &&
+                g_telemetry.throttle > 0.35f && s_peakClutchRpm > 0.45f) {
+                s_kickTimer = 0.28f;
+                s_kickStrength = std::clamp((s_peakClutchRpm - 0.35f) / 0.65f, 0.3f, 1.0f) * g_cfg.clutchKickStrength;
+                LogMsg("CLUTCH KICK! drive=%c gear=%d peakRpm=%.2f steer=%.2f",
+                       g_carDriveType, g_currentGear, s_peakClutchRpm, g_telemetry.steer);
+                if (g_cfg.ffbEnabled) TriggerRumble(5500, 150);
+            }
+            s_wasClutchDown = false;
+            s_peakClutchRpm = 0.0f;
+        }
+    } else {
+        s_wasClutchDown = false;
+        s_peakClutchRpm = 0.0f;
+        s_kickTimer = 0.0f;
     }
 
-    g_telemetry.gearMaxKmh   = gearMax;
-    g_telemetry.appliedGas   = gas;
-    g_telemetry.appliedBrake = brkOut;
-    g_telemetry.hitLimiter   = hitLimit;
+    g_telemetry.clutchKickActive = (s_kickTimer > 0.0f);
+    if (s_kickTimer > 0.0f) {
+        float kickFade = s_kickTimer / 0.28f;
+        s_kickTimer = std::max(0.0f, s_kickTimer - dt);
 
-    // Direct CVehicle input injection (works even if CPad hooks get bypassed!)
-    if (veh && g_telemetry.inVehicle && g_cfg.directVehicleWrite) {
-        uintptr_t v = reinterpret_cast<uintptr_t>(veh);
-        // GTA SA steer angle: positive = LEFT, negative = RIGHT
+        // Torque surge while kicking
+        if (gas > 0.0f) {
+            gas = std::min(1.0f, gas + 0.35f * s_kickStrength * kickFade);
+        }
+
+        // Yaw angular-velocity kick (GTA SA m_vecTurnSpeed.z: + = left, - = right)
+        float steerDir = -g_telemetry.steer;
+        if (fabsf(steerDir) > 0.08f) {
+            float yawFactor = 0.0f;
+            if (g_carDriveType == 'R')      yawFactor =  1.00f; // RWD / FR: strong rear breakaway
+            else if (g_carDriveType == '4') yawFactor =  0.45f; // AWD / 4WD: tight power-slide
+            else if (g_carDriveType == 'F') yawFactor = -0.20f; // FWD / FF: slight understeer push
+
+            float* turnZ = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 8);
+            float deltaYaw = steerDir * yawFactor * g_cfg.clutchKickYawStrength * s_kickStrength * kickFade * (dt * 60.0f);
+            *turnZ = std::clamp(*turnZ + deltaYaw, -0.35f, 0.35f);
+        }
+    }
+
+    // Realistic softer brake + prevent brake pedal from reversing unless in R
+    float brkOut = std::clamp(g_telemetry.brake * g_cfg.brakeStrength, 0.0f, 1.0f);
+    if (g_cfg.gearboxEnabled && g_currentGear != -1 && speedKmh < 3.0f) {
+        brkOut = 0.0f;
+    }
+
+    g_telemetry.engineOn      = g_engineOn;
+    g_telemetry.engineStalled = g_engineStalled;
+    g_telemetry.gearMaxKmh    = gearMax;
+    g_telemetry.appliedGas    = gas;
+    g_telemetry.appliedBrake  = brkOut;
+    g_telemetry.hitLimiter    = hitLimit;
+
+    // Direct CVehicle input injection
+    if (g_cfg.directVehicleWrite) {
         float steerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad;
         *reinterpret_cast<float*>(v + GTASA::VEH_STEER_ANGLE) = steerRad;
         *reinterpret_cast<float*>(v + GTASA::VEH_GAS_PEDAL)   = gas;
@@ -944,7 +1055,7 @@ static bool               g_d3dHooked   = false;
 static IDirect3DTexture9* g_fontTex     = nullptr;
 static float              g_charW[128]  = {};
 static constexpr int      FONT_CELL     = 32;
-static constexpr int      FONT_ATLAS_SZ = 512; // 16x16 grid of 32x32 smooth glyphs
+static constexpr int      FONT_ATLAS_SZ = 512;
 
 static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
     if (g_fontTex) return;
@@ -953,7 +1064,7 @@ static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth       = FONT_ATLAS_SZ;
-    bmi.bmiHeader.biHeight      = -FONT_ATLAS_SZ; // top-down
+    bmi.bmiHeader.biHeight      = -FONT_ATLAS_SZ;
     bmi.bmiHeader.biPlanes      = 1;
     bmi.bmiHeader.biBitCount    = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -1117,7 +1228,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
 
     const float s = std::clamp(g_cfg.hudScale, 0.7f, 2.0f);
 
-    // Geometry: Initial D Arcade circle on the left, speed + 3 straight bars on the right
     const float rOuter = 68.0f * s;
     const float rInner = 54.0f * s;
     const float rightAreaW = 148.0f * s;
@@ -1127,18 +1237,18 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     // 1. Circular dark dial backing
     DrawFilledCircle(dev, cx, cy, rOuter + 6.0f * s, 48, 0xCC0D1017);
 
-    // 2. Track arc (sweeps from bottom-left 135 deg clockwise over top to bottom-right 405 deg)
+    // 2. Track arc
     const float startDeg = 135.0f;
     const float sweepDeg = 270.0f;
     DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg, startDeg + sweepDeg, 48, 0xAA232936);
 
-    // 3. Redline zone (last 20% of arc)
+    // 3. Redline zone
     DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg + sweepDeg * 0.80f, startDeg + sweepDeg, 16, 0x66FF2B2B);
 
-    // 4. Live RPM arc fill (cyan -> white -> amber -> red)
+    // 4. Live RPM arc fill
     float rpm = std::clamp(g_telemetry.rpmNorm, 0.0f, 1.0f);
-    if (g_telemetry.hitLimiter) rpm = 0.98f;
-    DWORD arcCol = (rpm >= 0.82f || g_telemetry.hitLimiter) ? 0xFFFF3030 :
+    if (g_telemetry.hitLimiter && g_telemetry.engineOn) rpm = 0.98f;
+    DWORD arcCol = (rpm >= 0.82f || (g_telemetry.hitLimiter && g_telemetry.engineOn)) ? 0xFFFF3030 :
                    (rpm >= 0.65f) ? 0xFFFFAA22 : 0xFF33B8FF;
     DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg, startDeg + sweepDeg * rpm, 48, arcCol);
 
@@ -1154,18 +1264,39 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     sprintf_s(rpmBuf, "%4.0f", rpm * 8000.0f);
     DrawSmoothText(dev, cx - 18.0f * s, cy + 28.0f * s, 0.62f * s, 0xFFB5C0D0, rpmBuf);
 
-    // 6. Right-side readout: Speed (KM/H) next to the circle
+    // Status badges (OFF / STALL / KICK / CAM LOCK) above circle
+    if (!g_telemetry.engineOn) {
+        DWORD badgeCol = g_telemetry.engineStalled ? 0xEEFF3030 : 0xEEFFAA22;
+        const char* badgeTxt = g_telemetry.engineStalled ? "STALL" : "ENG OFF";
+        DrawRect(dev, cx - 42.0f * s, cy - rOuter - 28.0f * s, 84.0f * s, 18.0f * s, badgeCol);
+        DrawSmoothText(dev, cx - (g_telemetry.engineStalled ? 22.0f : 30.0f) * s,
+                       cy - rOuter - 27.0f * s, 0.54f * s, 0xFF111111, badgeTxt);
+    } else if (g_telemetry.clutchKickActive) {
+        DrawRect(dev, cx - 34.0f * s, cy - rOuter - 28.0f * s, 68.0f * s, 18.0f * s, 0xEE3BE374);
+        DrawSmoothText(dev, cx - 22.0f * s, cy - rOuter - 27.0f * s, 0.54f * s, 0xFF111111, "KICK");
+    } else if (g_telemetry.ffbTestActive) {
+        DrawRect(dev, cx - 42.0f * s, cy - rOuter - 28.0f * s, 84.0f * s, 18.0f * s, 0xEEFF9800);
+        DrawSmoothText(dev, cx - 34.0f * s, cy - rOuter - 27.0f * s, 0.54f * s, 0xFF111111, "FFB TEST");
+    }
+
+    // 6. Right-side readout: Speed (KM/H) next to circle
     const float rx = cx + rOuter + 18.0f * s;
     const float ry = cy - 42.0f * s;
     DrawRect(dev, rx - 8.0f * s, ry - 12.0f * s, 138.0f * s, 108.0f * s, 0xCC0D1017);
-    DrawRect(dev, rx - 8.0f * s, ry - 12.0f * s, 138.0f * s, 2.5f * s, g_telemetry.hitLimiter ? 0xFFFF3030 : 0xFF33B8FF);
+    DrawRect(dev, rx - 8.0f * s, ry - 12.0f * s, 138.0f * s, 2.5f * s,
+             (!g_telemetry.engineOn) ? 0xFFFFAA22 : (g_telemetry.hitLimiter ? 0xFFFF3030 : 0xFF33B8FF));
 
     char spdBuf[16];
     sprintf_s(spdBuf, "%3.0f", g_telemetry.speedKmh);
     DrawSmoothText(dev, rx, ry - 2.0f * s, 1.35f * s, 0xFFFFFFFF, spdBuf);
     DrawSmoothText(dev, rx + 4.0f * s, ry + 34.0f * s, 0.62f * s, 0xFF9AA4B2, "KM/H");
 
-    // 7. Three sleek straight vertical pedal bars on the right side (C / B / T)
+    // Drivetrain badge (RWD / AWD / FWD) under KM/H
+    const char* dtLbl = (g_telemetry.driveType == '4') ? "AWD" :
+                        (g_telemetry.driveType == 'F') ? "FWD" : "RWD";
+    DrawSmoothText(dev, rx + 4.0f * s, ry + 56.0f * s, 0.50f * s, 0xFF33B8FF, dtLbl);
+
+    // 7. Three straight vertical pedal bars on the right side (C / B / T)
     const float barBaseY = ry + 78.0f * s;
     const float barH     = 72.0f * s;
     const float barW     = 11.0f * s;
@@ -1204,11 +1335,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     DWORD nrCol = (g_telemetry.gear == -1) ? 0xFFFF4D4D : (g_telemetry.gear == 0 ? 0xFF33B8FF : 0xFF778090);
     DrawSmoothText(dev, gx + 28.0f * s, gy + 18.0f * s, 0.50f * s, nrCol, (g_telemetry.gear == -1) ? "R" : "N/R");
 
-    if (g_telemetry.ffbTestActive) {
-        DrawRect(dev, cx - 42.0f * s, cy - rOuter - 28.0f * s, 84.0f * s, 18.0f * s, 0xEEFF9800);
-        DrawSmoothText(dev, cx - 34.0f * s, cy - rOuter - 27.0f * s, 0.55f * s, 0xFF111111, "FFB TEST");
-    }
-
     sb->Apply();
     sb->Release();
 }
@@ -1233,7 +1359,7 @@ static void TryHookD3D9() {
 }
 
 // ============================================================================
-// Wheel Polling & Camera Pulse
+// Wheel Polling & Camera Lock Toggle
 // ============================================================================
 static void PollWheel() {
     if (!g_cfg.enabled) return;
@@ -1270,10 +1396,31 @@ static void PollWheel() {
         ? NormalizePedal(g_cfg.clutchAxis, g_cfg.invertClutch, g_cfg.clutchDeadzone, 1.0f)
         : 0.0f;
 
-    void* veh = GTASA::FindPlayerVehicle();
-    g_telemetry.inVehicle = (veh != nullptr) && !GTASA::IsPausedOrInMenu();
+    // Camera lock toggle (default F9)
+    if (g_cfg.cameraLockToggleVK > 0) {
+        bool camKeyDown = (GetAsyncKeyState(g_cfg.cameraLockToggleVK) & 0x8000) != 0;
+        if (camKeyDown && !g_prevCamLockKey) {
+            g_camLockActive = !g_camLockActive;
+            LogMsg("Camera lock toggled -> %s", g_camLockActive ? "ON" : "OFF");
+        }
+        g_prevCamLockKey = camKeyDown;
+    }
+    g_telemetry.camLockActive = g_camLockActive;
 
-    UpdateGearboxAndVehicle(veh);
+    // Cars-only filter: exclude helicopters, planes, boats, bikes, motorcycles, BMX, quads, trains
+    void* veh = GTASA::FindPlayerVehicle();
+    bool isCar = GTASA::IsSupportedCar(veh);
+    if (veh != g_lastAnyVehPtr) {
+        g_lastAnyVehPtr = veh;
+        if (veh) {
+            uint32_t sub = *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(veh) + GTASA::VEH_SUBCLASS);
+            LogMsg("Vehicle entered: subClass=%u (%s)", sub, isCar ? "CAR - mod active" : "EXCLUDED - vanilla controls");
+        }
+    }
+
+    g_telemetry.inVehicle = (veh != nullptr) && isCar && !GTASA::IsPausedOrInMenu();
+
+    UpdateGearboxAndVehicle(isCar ? veh : nullptr);
     UpdateFFB(g_telemetry.inVehicle, g_telemetry.speedKmh);
 
     if (g_telemetry.inVehicle && g_cfg.btnCamera >= 0 && IsButtonJustPressed(g_cfg.btnCamera)) {
@@ -1295,11 +1442,12 @@ static void PollWheel() {
         for (int i = 0; i < 32; ++i) {
             if (IsButtonDown(i)) pressed += std::to_string(i) + " ";
         }
-        LogMsg("X=%6ld Y=%6ld RZ=%6ld S1=%6ld | btns: %s| steer=%.2f thr=%.2f gas=%.2f brk=%.2f clu=%.2f gear=%d spd=%.1f/%.0f",
+        LogMsg("X=%6ld Y=%6ld RZ=%6ld S1=%6ld | btns: %s| steer=%.2f thr=%.2f gas=%.2f brk=%.2f clu=%.2f gear=%d eng=%d spd=%.1f/%.0f",
                g_state.lX, g_state.lY, g_state.lRz, g_state.rglSlider[1],
                pressed.c_str(),
                g_telemetry.steer, g_telemetry.throttle, g_telemetry.appliedGas,
                g_telemetry.brake, g_telemetry.clutch, g_telemetry.gear,
+               g_telemetry.engineOn ? 1 : 0,
                g_telemetry.speedKmh, g_telemetry.gearMaxKmh);
     }
 }
@@ -1325,13 +1473,12 @@ static void __cdecl Hook_UpdatePads() {
     orig_UpdatePads();
     PollWheel();
 
-    // Suppress GTA SA's native joystick reading of resting G27 pedals (+32767)
-    // and lock car camera (Vice City style) by zeroing CPad::NewState analog stick axes.
     void* pad0 = GTASA::GetPad0();
     if (pad0 && g_telemetry.deviceReady) {
-        auto* sticks = reinterpret_cast<int16_t*>(pad0); // CControllerState at offset 0x00: LX, LY, RX, RY
-        if (g_cfg.blockNativeJoystickAxes && !g_telemetry.inVehicle) {
-            // Completely overwrite resting G27 pedal axis (+32767) with clean keyboard movement on foot
+        auto* sticks = reinterpret_cast<int16_t*>(pad0);
+        void* rawVeh = GTASA::FindPlayerVehicle();
+        // On foot (not in any vehicle): block resting G27 pedals from walking CJ backward
+        if (g_cfg.blockNativeJoystickAxes && !rawVeh && !GTASA::IsPausedOrInMenu()) {
             int16_t lx = 0, ly = 0;
             if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000))  lx -= 128;
             if ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000)) lx += 128;
@@ -1340,12 +1487,12 @@ static void __cdecl Hook_UpdatePads() {
             sticks[0] = lx;
             sticks[1] = ly;
         }
-        if (g_cfg.lockCarCamera && g_telemetry.inVehicle) {
-            sticks[2] = 0; // RightStickX (suppresses pedal-driven camera drift)
+        // Built-in Vice City camera lock for cars only
+        if (g_camLockActive && g_telemetry.inVehicle) {
+            sticks[2] = 0; // RightStickX
             sticks[3] = 0; // RightStickY
-            // Suppress look-left/look-right analog camera drift from resting wheel axes
-            auto* padBytes = reinterpret_cast<int16_t*>(pad0);
-            padBytes[4] = 0; // LeftShoulder1 (unused for camera lock check safely)
+            sticks[4] = 0;
+            GTASA::RestoreCameraBehindVehicle();
         }
     }
 }
@@ -1362,7 +1509,6 @@ static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
 static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
     int16_t gameVal = orig_GetAccelerate(thisPtr);
     if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        // Only apply positive forward gas here (and strictly honor gear cap/Neutral!)
         float fwdGas = (g_telemetry.appliedGas > 0.0f) ? g_telemetry.appliedGas : 0.0f;
         if (g_cfg.gearboxEnabled) return static_cast<int16_t>(fwdGas * 255.0f);
         int16_t wheelVal = static_cast<int16_t>(fwdGas * 255.0f);
@@ -1462,7 +1608,7 @@ static DWORD WINAPI InitThread(LPVOID hMod) {
     g_logPath = dir + "LogiWheelSA.log";
 
     LoadConfig();
-    LogMsg("=== LogiWheelSA Initial D Arcade HUD + Handling Gearbox starting ===");
+    LogMsg("=== LogiWheelSA (Cars-Only + CamLock + Ignition/Stall + ClutchKick) starting ===");
     LogMsg("INI: %s", g_iniPath.c_str());
 
     if (!g_cfg.enabled) {

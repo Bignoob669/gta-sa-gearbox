@@ -170,7 +170,7 @@ struct Config {
     bool  gearboxEnabled              = true;
     bool  directVehicleWrite          = true; // Direct CVehicle::m_fSteerAngle/Gas/Brake injection
     bool  neutralBlocksThrottle       = true;
-    bool  requireClutchForShift       = false;
+    bool  requireClutchForShift       = true;
     int   btnGear1                    = 9;
     int   btnGear2                    = 10;
     int   btnGear3                    = 11;
@@ -291,7 +291,7 @@ static void LoadConfig() {
     g_cfg.gearboxEnabled        = ReadIniBool("Gearbox", "Enabled", true);
     g_cfg.directVehicleWrite    = ReadIniBool("Gearbox", "DirectVehicleWrite", true);
     g_cfg.neutralBlocksThrottle = ReadIniBool("Gearbox", "NeutralBlocksThrottle", true);
-    g_cfg.requireClutchForShift = ReadIniBool("Gearbox", "RequireClutch", false);
+    g_cfg.requireClutchForShift = ReadIniBool("Gearbox", "RequireClutch", true);
     g_cfg.btnGear1              = ReadIniInt("Gearbox", "Gear1Button", 9);
     g_cfg.btnGear2              = ReadIniInt("Gearbox", "Gear2Button", 10);
     g_cfg.btnGear3              = ReadIniInt("Gearbox", "Gear3Button", 11);
@@ -660,7 +660,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
     }
 
     // Holding clutch down disconnects power from wheels
-    if (g_cfg.clutchEnabled && g_telemetry.clutch > 0.75f) {
+    if (g_cfg.clutchEnabled && g_telemetry.clutch > g_cfg.clutchBitePoint) {
         gas = 0.0f;
     }
 

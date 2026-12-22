@@ -172,7 +172,8 @@ struct WheelTelemetry {
     float steer;        // -1.0 (left) .. +1.0 (right)
     float throttle;     //  0.0 ..  1.0 (raw pedal)
     float appliedGas;   // -1.0 ..  1.0 (after gearbox / speed cap)
-    float brake;        //  0.0 ..  1.0
+    float brake;        //  0.0 ..  1.0 (raw pedal)
+    float appliedBrake; //  0.0 ..  1.0 (softened + anti-reverse at stop)
     float clutch;       //  0.0 ..  1.0
     int   gear;         // -1 = R, 0 = N, 1..6 = forward gears
     int   maxGears;     // 1..6 from vehicle handling data
@@ -215,7 +216,8 @@ struct Config {
     bool        combinedPedals        = false;
     float       pedalDeadzone         = 0.04f;
     float       throttleGamma         = 1.0f;
-    float       brakeGamma            = 1.0f;
+    float       brakeGamma            = 1.8f;
+    float       brakeStrength         = 0.50f;
 
     bool        clutchEnabled         = true;
     std::string clutchAxis            = "SL1";
@@ -338,7 +340,8 @@ static void LoadConfig() {
     g_cfg.combinedPedals        = ReadIniBool("Pedals", "CombinedPedals", false);
     g_cfg.pedalDeadzone         = ReadIniFloat("Pedals", "Deadzone", 0.04f);
     g_cfg.throttleGamma         = ReadIniFloat("Pedals", "ThrottleGamma", 1.0f);
-    g_cfg.brakeGamma            = ReadIniFloat("Pedals", "BrakeGamma", 1.0f);
+    g_cfg.brakeGamma            = ReadIniFloat("Pedals", "BrakeGamma", 1.8f);
+    g_cfg.brakeStrength         = ReadIniFloat("Pedals", "BrakeStrength", 0.50f);
 
     g_cfg.clutchEnabled         = ReadIniBool("Clutch", "Enabled", true);
     g_cfg.clutchAxis            = ReadIniStr("Clutch", "Axis", "SL1");
@@ -737,7 +740,7 @@ static void* g_lastVehPtr    = nullptr;
 static float g_carGearCaps[7] = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
 
 // Higher gears accelerate slower (real-world torque multiplication curve)
-static const float kGearTorque[7] = { 0.0f, 1.00f, 0.78f, 0.58f, 0.42f, 0.30f, 0.22f };
+static const float kGearTorque[7] = { 0.0f, 1.00f, 0.72f, 0.48f, 0.30f, 0.20f, 0.14f };
 static constexpr float kReverseTorque = 0.75f;
 
 static void RefreshVehicleHandling(void* veh) {
@@ -809,9 +812,9 @@ static void UpdateGearboxAndVehicle(void* veh) {
         else if (IsButtonDown(g_cfg.btnGear6))       desiredGear = 6;
         else if (IsButtonDown(g_cfg.btnGearReverse)) desiredGear = -1;
 
-        // Lock out gears above this vehicle's handling gear count (e.g. 5 & 6 blocked on a 4-speed Bobcat)
+        // If car doesn't have gear 5/6 (e.g. 4-speed Bobcat), clamp shift to top available gear (4)
         if (desiredGear > g_carMaxGears) {
-            desiredGear = g_currentGear; // ignore invalid gate slot
+            desiredGear = g_carMaxGears;
         }
 
         bool clutchAllows = !g_cfg.requireClutchForShift || (g_telemetry.clutch > g_cfg.clutchBitePoint);
@@ -865,7 +868,12 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 hitLimit = true;
             } else {
                 // Real torque scaling: lower gears pull harder, higher gears accelerate slower
-                gas = g_telemetry.throttle * kGearTorque[g_currentGear];
+                float tq = kGearTorque[g_currentGear];
+                // Bog-down penalty when launching in too high a gear (3rd..6th at low speed)
+                if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) {
+                    tq *= 0.45f;
+                }
+                gas = g_telemetry.throttle * tq;
             }
         }
     }
@@ -888,9 +896,16 @@ static void UpdateGearboxAndVehicle(void* veh) {
     s_rpmNorm += (targetRpm - s_rpmNorm) * rpmLerp;
     g_telemetry.rpmNorm = std::clamp(s_rpmNorm, 0.0f, 1.0f);
 
-    g_telemetry.gearMaxKmh = gearMax;
-    g_telemetry.appliedGas = gas;
-    g_telemetry.hitLimiter = hitLimit;
+    // Realistic softer brake (keeps more momentum) + prevent brake pedal from reversing unless in R!
+    float brkOut = std::clamp(g_telemetry.brake * g_cfg.brakeStrength, 0.0f, 1.0f);
+    if (g_cfg.gearboxEnabled && g_currentGear != -1 && speedKmh < 3.0f) {
+        brkOut = 0.0f; // prevent GTA SA from auto-reversing when stopped and holding brake
+    }
+
+    g_telemetry.gearMaxKmh   = gearMax;
+    g_telemetry.appliedGas   = gas;
+    g_telemetry.appliedBrake = brkOut;
+    g_telemetry.hitLimiter   = hitLimit;
 
     // Direct CVehicle input injection (works even if CPad hooks get bypassed!)
     if (veh && g_telemetry.inVehicle && g_cfg.directVehicleWrite) {
@@ -899,7 +914,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         float steerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad;
         *reinterpret_cast<float*>(v + GTASA::VEH_STEER_ANGLE) = steerRad;
         *reinterpret_cast<float*>(v + GTASA::VEH_GAS_PEDAL)   = gas;
-        *reinterpret_cast<float*>(v + GTASA::VEH_BRAKE_PEDAL) = g_telemetry.brake;
+        *reinterpret_cast<float*>(v + GTASA::VEH_BRAKE_PEDAL) = brkOut;
         static bool s_loggedDirect = false;
         if (!s_loggedDirect && (fabsf(gas) > 0.05f || fabsf(g_telemetry.steer) > 0.1f)) {
             s_loggedDirect = true;
@@ -1315,17 +1330,22 @@ static void __cdecl Hook_UpdatePads() {
     void* pad0 = GTASA::GetPad0();
     if (pad0 && g_telemetry.deviceReady) {
         auto* sticks = reinterpret_cast<int16_t*>(pad0); // CControllerState at offset 0x00: LX, LY, RX, RY
-        bool kbdMove = (GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState('S') & 0x8000) ||
-                       (GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState('D') & 0x8000) ||
-                       (GetAsyncKeyState(VK_UP) & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000) ||
-                       (GetAsyncKeyState(VK_LEFT) & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000);
-        if (g_cfg.blockNativeJoystickAxes && !kbdMove) {
-            sticks[0] = 0; // LeftStickX
-            sticks[1] = 0; // LeftStickY (fixes CJ walking backward on foot!)
+        if (g_cfg.blockNativeJoystickAxes && !g_telemetry.inVehicle) {
+            // Completely overwrite resting G27 pedal axis (+32767) with clean keyboard movement on foot
+            int16_t lx = 0, ly = 0;
+            if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000))  lx -= 128;
+            if ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000)) lx += 128;
+            if ((GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState(VK_UP) & 0x8000))    ly -= 128;
+            if ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000))  ly += 128;
+            sticks[0] = lx;
+            sticks[1] = ly;
         }
         if (g_cfg.lockCarCamera && g_telemetry.inVehicle) {
-            sticks[2] = 0; // RightStickX (fixes camera spinning from resting RZ pedal!)
+            sticks[2] = 0; // RightStickX (suppresses pedal-driven camera drift)
             sticks[3] = 0; // RightStickY
+            // Suppress look-left/look-right analog camera drift from resting wheel axes
+            auto* padBytes = reinterpret_cast<int16_t*>(pad0);
+            padBytes[4] = 0; // LeftShoulder1 (unused for camera lock check safely)
         }
     }
 }
@@ -1354,11 +1374,14 @@ static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
 static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
     int16_t gameVal = orig_GetBrake(thisPtr);
     if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        float brk = g_telemetry.brake;
+        float brk = g_telemetry.appliedBrake;
         if (g_telemetry.appliedGas < 0.0f) {
             brk = std::max(brk, -g_telemetry.appliedGas);
         }
-        int16_t wheelVal = static_cast<int16_t>(brk * 255.0f);
+        if (g_cfg.gearboxEnabled) {
+            return static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
+        }
+        int16_t wheelVal = static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
         if (wheelVal >= gameVal) return wheelVal;
     }
     return gameVal;

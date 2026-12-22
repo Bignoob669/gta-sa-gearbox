@@ -82,6 +82,7 @@
 #pragma comment(lib, "dinput8.lib")
 #pragma comment(lib, "dxguid.lib")
 #pragma comment(lib, "d3d9.lib")
+#pragma comment(lib, "gdi32.lib")
 
 // ============================================================================
 // GTA SA 1.0 US Verified Addresses & Offsets
@@ -177,6 +178,7 @@ struct WheelTelemetry {
     int   maxGears;     // 1..6 from vehicle handling data
     float speedKmh;
     float gearMaxKmh;
+    float rpmNorm;      // 0.0 .. 1.0 arcade tachometer
     bool  hitLimiter;
     bool  ffbTestActive;
 };
@@ -226,19 +228,21 @@ struct Config {
     int btnFireNitro                  = 2;
     int btnEnterExit                  = 3;
     int btnHydraulics                 = 1;
-    int btnCamera                     = 8;
+    int btnCamera                     = -1;
 
     bool  gearboxEnabled              = true;
     bool  directVehicleWrite          = true; // Direct CVehicle::m_fSteerAngle/Gas/Brake injection
     bool  neutralBlocksThrottle       = true;
     bool  requireClutchForShift       = true;
-    int   btnGear1                    = 9;
-    int   btnGear2                    = 10;
-    int   btnGear3                    = 11;
-    int   btnGear4                    = 12;
-    int   btnGear5                    = 13;
-    int   btnGear6                    = 14;
-    int   btnGearReverse              = 15;
+    bool  blockNativeJoystickAxes     = true;
+    bool  lockCarCamera               = true;
+    int   btnGear1                    = 8;
+    int   btnGear2                    = 9;
+    int   btnGear3                    = 10;
+    int   btnGear4                    = 11;
+    int   btnGear5                    = 12;
+    int   btnGear6                    = 13;
+    int   btnGearReverse              = 14;
     float gearMaxKmh[7]               = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
     float reverseMaxKmh               = 35.0f;
 
@@ -347,19 +351,21 @@ static void LoadConfig() {
     g_cfg.btnFireNitro          = ParseButtonToken(ReadIniStr("Buttons", "FireNitro", "2"), 2);
     g_cfg.btnEnterExit          = ParseButtonToken(ReadIniStr("Buttons", "EnterExit", "3"), 3);
     g_cfg.btnHydraulics         = ParseButtonToken(ReadIniStr("Buttons", "Hydraulics", "1"), 1);
-    g_cfg.btnCamera             = ParseButtonToken(ReadIniStr("Buttons", "Camera", "8"), 8);
+    g_cfg.btnCamera             = ParseButtonToken(ReadIniStr("Buttons", "Camera", "NONE"), -1);
 
     g_cfg.gearboxEnabled        = ReadIniBool("Gearbox", "Enabled", true);
     g_cfg.directVehicleWrite    = ReadIniBool("Gearbox", "DirectVehicleWrite", true);
     g_cfg.neutralBlocksThrottle = ReadIniBool("Gearbox", "NeutralBlocksThrottle", true);
     g_cfg.requireClutchForShift = ReadIniBool("Gearbox", "RequireClutch", true);
-    g_cfg.btnGear1              = ReadIniInt("Gearbox", "Gear1Button", 9);
-    g_cfg.btnGear2              = ReadIniInt("Gearbox", "Gear2Button", 10);
-    g_cfg.btnGear3              = ReadIniInt("Gearbox", "Gear3Button", 11);
-    g_cfg.btnGear4              = ReadIniInt("Gearbox", "Gear4Button", 12);
-    g_cfg.btnGear5              = ReadIniInt("Gearbox", "Gear5Button", 13);
-    g_cfg.btnGear6              = ReadIniInt("Gearbox", "Gear6Button", 14);
-    g_cfg.btnGearReverse        = ReadIniInt("Gearbox", "ReverseButton", 15);
+    g_cfg.blockNativeJoystickAxes = ReadIniBool("Gearbox", "BlockNativeJoystickAxes", true);
+    g_cfg.lockCarCamera           = ReadIniBool("Gearbox", "LockCarCamera", true);
+    g_cfg.btnGear1              = ReadIniInt("Gearbox", "Gear1Button", 8);
+    g_cfg.btnGear2              = ReadIniInt("Gearbox", "Gear2Button", 9);
+    g_cfg.btnGear3              = ReadIniInt("Gearbox", "Gear3Button", 10);
+    g_cfg.btnGear4              = ReadIniInt("Gearbox", "Gear4Button", 11);
+    g_cfg.btnGear5              = ReadIniInt("Gearbox", "Gear5Button", 12);
+    g_cfg.btnGear6              = ReadIniInt("Gearbox", "Gear6Button", 13);
+    g_cfg.btnGearReverse        = ReadIniInt("Gearbox", "ReverseButton", 14);
     g_cfg.gearMaxKmh[1]         = ReadIniFloat("Gearbox", "Gear1MaxKmh", 45.0f);
     g_cfg.gearMaxKmh[2]         = ReadIniFloat("Gearbox", "Gear2MaxKmh", 85.0f);
     g_cfg.gearMaxKmh[3]         = ReadIniFloat("Gearbox", "Gear3MaxKmh", 125.0f);
@@ -761,18 +767,24 @@ static void RefreshVehicleHandling(void* veh) {
 
     if (validDrive && validEngine && nGears >= 1 && nGears <= 6) {
         g_carMaxGears = static_cast<int>(nGears);
-        // Read per-gear max velocity from m_aGears[0..nGears] (each tTransmissionGear = 12 bytes, float at +0)
-        // Use safe sanity range so bad entries never lock the car at 0 km/h
+        // In GTA SA cTransmission: m_aGears[0] = Reverse, m_aGears[1..nGears] = Forward 1..N (12 bytes each)
+        float revRaw = *reinterpret_cast<float*>(trans + 0);
+        float revKmh = fabsf(revRaw) * 180.0f;
+        if (revKmh >= 12.0f && revKmh <= 90.0f) {
+            g_carGearCaps[0] = revKmh;
+        } else {
+            g_carGearCaps[0] = g_cfg.reverseMaxKmh;
+        }
         for (int g = 1; g <= g_carMaxGears; ++g) {
-            float gearMaxRaw = *reinterpret_cast<float*>(trans + (g - 1) * 12);
+            float gearMaxRaw = *reinterpret_cast<float*>(trans + g * 12);
             float gearKmh = gearMaxRaw * 180.0f;
             if (gearKmh >= 18.0f && gearKmh <= 320.0f) {
                 g_carGearCaps[g] = gearKmh;
             }
         }
-        LogMsg("Handling loaded: drive=%c eng=%c gears=%d | caps: 1=%.0f 2=%.0f 3=%.0f 4=%.0f 5=%.0f 6=%.0f",
+        LogMsg("Handling loaded: drive=%c eng=%c gears=%d | R=%.0f 1=%.0f 2=%.0f 3=%.0f 4=%.0f 5=%.0f 6=%.0f",
                driveType, engineType, g_carMaxGears,
-               g_carGearCaps[1], g_carGearCaps[2], g_carGearCaps[3],
+               g_carGearCaps[0], g_carGearCaps[1], g_carGearCaps[2], g_carGearCaps[3],
                g_carGearCaps[4], g_carGearCaps[5], g_carGearCaps[6]);
     } else {
         LogMsg("Handling check skipped (drive=0x%02X eng=0x%02X nGears=%u); using INI defaults (6 gears).",
@@ -838,7 +850,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
             gearMax = 0.0f;
             if (g_cfg.neutralBlocksThrottle) gas = 0.0f;
         } else if (g_currentGear == -1) {
-            gearMax = g_cfg.reverseMaxKmh;
+            gearMax = (g_carGearCaps[0] > 5.0f) ? g_carGearCaps[0] : g_cfg.reverseMaxKmh;
             if (speedKmh >= gearMax) {
                 gas = 0.0f;
                 hitLimit = true;
@@ -863,6 +875,19 @@ static void UpdateGearboxAndVehicle(void* veh) {
         gas = 0.0f;
     }
 
+    // Smooth arcade RPM (0..1): tracks speed/gearMax in gear, free-revs in Neutral or clutch pressed
+    static float s_rpmNorm = 0.08f;
+    float targetRpm = 0.08f;
+    bool freeRev = (g_currentGear == 0) || (g_cfg.clutchEnabled && g_telemetry.clutch > g_cfg.clutchBitePoint);
+    if (freeRev) {
+        targetRpm = 0.08f + g_telemetry.throttle * 0.87f;
+    } else if (gearMax > 1.0f) {
+        targetRpm = 0.12f + std::clamp(speedKmh / gearMax, 0.0f, 1.0f) * 0.85f;
+    }
+    float rpmLerp = (targetRpm > s_rpmNorm) ? 0.18f : 0.10f;
+    s_rpmNorm += (targetRpm - s_rpmNorm) * rpmLerp;
+    g_telemetry.rpmNorm = std::clamp(s_rpmNorm, 0.0f, 1.0f);
+
     g_telemetry.gearMaxKmh = gearMax;
     g_telemetry.appliedGas = gas;
     g_telemetry.hitLimiter = hitLimit;
@@ -884,17 +909,96 @@ static void UpdateGearboxAndVehicle(void* veh) {
 }
 
 // ============================================================================
-// Direct3D 9 Built-In Telemetry HUD
+// Direct3D 9 Initial D Arcade-Style HUD (Smooth Circular RPM + Crisp GDI Font)
 // ============================================================================
 struct HudVertex {
     float x, y, z, rhw;
     DWORD color;
 };
-static constexpr DWORD HUD_FVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+struct HudTexVertex {
+    float x, y, z, rhw;
+    DWORD color;
+    float u, v;
+};
+static constexpr DWORD HUD_FVF     = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+static constexpr DWORD HUD_TEX_FVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
 using EndScene_t = HRESULT (WINAPI*)(IDirect3DDevice9*);
-static EndScene_t orig_EndScene = nullptr;
-static bool       g_d3dHooked   = false;
+static EndScene_t         orig_EndScene = nullptr;
+static bool               g_d3dHooked   = false;
+static IDirect3DTexture9* g_fontTex     = nullptr;
+static float              g_charW[128]  = {};
+static constexpr int      FONT_CELL     = 32;
+static constexpr int      FONT_ATLAS_SZ = 512; // 16x16 grid of 32x32 smooth glyphs
+
+static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
+    if (g_fontTex) return;
+
+    HDC hdc = CreateCompatibleDC(nullptr);
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = FONT_ATLAS_SZ;
+    bmi.bmiHeader.biHeight      = -FONT_ATLAS_SZ; // top-down
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(hdc);
+        return;
+    }
+
+    HGDIOBJ oldBmp = SelectObject(hdc, bmp);
+    memset(bits, 0, FONT_ATLAS_SZ * FONT_ATLAS_SZ * 4);
+
+    HFONT font = CreateFontA(
+        26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        ANSI_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial");
+    HGDIOBJ oldFont = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+
+    for (int ch = 32; ch < 127; ++ch) {
+        int col = ch % 16;
+        int row = ch / 16;
+        char s[2] = { static_cast<char>(ch), 0 };
+        SIZE sz = {};
+        GetTextExtentPoint32A(hdc, s, 1, &sz);
+        g_charW[ch] = static_cast<float>(sz.cx);
+        TextOutA(hdc, col * FONT_CELL + 2, row * FONT_CELL + 2, s, 1);
+    }
+
+    IDirect3DTexture9* tex = nullptr;
+    if (SUCCEEDED(dev->CreateTexture(FONT_ATLAS_SZ, FONT_ATLAS_SZ, 1, 0,
+                                     D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) && tex) {
+        D3DLOCKED_RECT lr = {};
+        if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, 0))) {
+            auto* src = static_cast<uint32_t*>(bits);
+            for (int y = 0; y < FONT_ATLAS_SZ; ++y) {
+                auto* dst = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(lr.pBits) + y * lr.Pitch);
+                for (int x = 0; x < FONT_ATLAS_SZ; ++x) {
+                    uint32_t p = src[y * FONT_ATLAS_SZ + x];
+                    uint8_t lum = static_cast<uint8_t>(p & 0xFF);
+                    dst[x] = (static_cast<uint32_t>(lum) << 24) | 0x00FFFFFF;
+                }
+            }
+            tex->UnlockRect(0);
+            g_fontTex = tex;
+        } else {
+            tex->Release();
+        }
+    }
+
+    SelectObject(hdc, oldFont);
+    SelectObject(hdc, oldBmp);
+    DeleteObject(font);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
+}
 
 static void DrawRect(IDirect3DDevice9* dev, float x, float y, float w, float h, DWORD col) {
     HudVertex v[4] = {
@@ -906,61 +1010,68 @@ static void DrawRect(IDirect3DDevice9* dev, float x, float y, float w, float h, 
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(HudVertex));
 }
 
-struct Glyph { char c; uint8_t row[7]; };
-static const Glyph kFont[] = {
-    {'0', {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}},
-    {'1', {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}},
-    {'2', {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}},
-    {'3', {0x1F,0x02,0x04,0x06,0x01,0x11,0x0E}},
-    {'4', {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}},
-    {'5', {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}},
-    {'6', {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}},
-    {'7', {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}},
-    {'8', {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}},
-    {'9', {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}},
-    {'N', {0x11,0x19,0x15,0x13,0x11,0x11,0x11}},
-    {'R', {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}},
-    {'K', {0x11,0x12,0x14,0x18,0x14,0x12,0x11}},
-    {'M', {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}},
-    {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
-    {'C', {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}},
-    {'B', {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}},
-    {'T', {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}},
-    {'F', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}},
-    {'E', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}},
-    {'S', {0x0E,0x11,0x10,0x0E,0x01,0x11,0x0E}},
-    {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}},
-    {'X', {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}},
-    {'/', {0x01,0x01,0x02,0x04,0x08,0x10,0x10}},
-    {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
-};
-
-static const uint8_t* FindGlyph(char ch) {
-    for (const auto& g : kFont) {
-        if (g.c == ch) return g.row;
-    }
-    return nullptr;
-}
-
-static void DrawText(IDirect3DDevice9* dev, float x, float y, float scale, DWORD col, const char* txt) {
+static void DrawSmoothText(IDirect3DDevice9* dev, float x, float y, float scale, DWORD col, const char* txt) {
+    if (!g_fontTex || !txt) return;
+    dev->SetTexture(0, g_fontTex);
+    dev->SetFVF(HUD_TEX_FVF);
     float cx = x;
     for (const char* p = txt; *p; ++p) {
-        const uint8_t* rows = FindGlyph(*p);
-        if (rows) {
-            for (int r = 0; r < 7; ++r) {
-                for (int c = 0; c < 5; ++c) {
-                    if (rows[r] & (1 << (4 - c))) {
-                        DrawRect(dev, cx + c * scale, y + r * scale, scale, scale, col);
-                    }
-                }
-            }
-        }
-        cx += 6.0f * scale;
+        int ch = static_cast<unsigned char>(*p);
+        if (ch < 32 || ch >= 127) continue;
+        int colIdx = ch % 16;
+        int rowIdx = ch / 16;
+        float u0 = static_cast<float>(colIdx * FONT_CELL) / FONT_ATLAS_SZ;
+        float v0 = static_cast<float>(rowIdx * FONT_CELL) / FONT_ATLAS_SZ;
+        float u1 = static_cast<float>(colIdx * FONT_CELL + FONT_CELL) / FONT_ATLAS_SZ;
+        float v1 = static_cast<float>(rowIdx * FONT_CELL + FONT_CELL) / FONT_ATLAS_SZ;
+        float w  = FONT_CELL * scale;
+        float h  = FONT_CELL * scale;
+        HudTexVertex v[4] = {
+            { cx,     y,     0.0f, 1.0f, col, u0, v0 },
+            { cx + w, y,     0.0f, 1.0f, col, u1, v0 },
+            { cx,     y + h, 0.0f, 1.0f, col, u0, v1 },
+            { cx + w, y + h, 0.0f, 1.0f, col, u1, v1 },
+        };
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(HudTexVertex));
+        cx += std::max(8.0f, g_charW[ch]) * scale;
     }
+    dev->SetTexture(0, nullptr);
+    dev->SetFVF(HUD_FVF);
+}
+
+static void DrawArcRing(IDirect3DDevice9* dev, float cx, float cy,
+                        float rInner, float rOuter, float startDeg, float endDeg,
+                        int segments, DWORD col) {
+    if (segments < 2) return;
+    static HudVertex verts[130];
+    if (segments > 64) segments = 64;
+    const float kDeg2Rad = 3.14159265f / 180.0f;
+    for (int i = 0; i <= segments; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(segments);
+        float ang = (startDeg + (endDeg - startDeg) * t) * kDeg2Rad;
+        float cs = cosf(ang);
+        float sn = sinf(ang);
+        verts[i * 2 + 0] = { cx + cs * rInner, cy + sn * rInner, 0.0f, 1.0f, col };
+        verts[i * 2 + 1] = { cx + cs * rOuter, cy + sn * rOuter, 0.0f, 1.0f, col };
+    }
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, segments * 2, verts, sizeof(HudVertex));
+}
+
+static void DrawFilledCircle(IDirect3DDevice9* dev, float cx, float cy, float r, int segments, DWORD col) {
+    static HudVertex verts[66];
+    if (segments > 64) segments = 64;
+    verts[0] = { cx, cy, 0.0f, 1.0f, col };
+    const float kTwoPi = 6.2831853f;
+    for (int i = 0; i <= segments; ++i) {
+        float ang = (static_cast<float>(i) / segments) * kTwoPi;
+        verts[i + 1] = { cx + cosf(ang) * r, cy + sinf(ang) * r, 0.0f, 1.0f, col };
+    }
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, segments, verts, sizeof(HudVertex));
 }
 
 static void RenderHUD(IDirect3DDevice9* dev) {
     if (!g_cfg.hudEnabled || !g_telemetry.inVehicle) return;
+    BuildSmoothFontAtlas(dev);
 
     D3DVIEWPORT9 vp = {};
     if (FAILED(dev->GetViewport(&vp))) return;
@@ -980,103 +1091,107 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
     dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
     const float s = std::clamp(g_cfg.hudScale, 0.7f, 2.0f);
-    const float panelW = 240.0f * s;
-    const float panelH = 116.0f * s;
-    const float px = static_cast<float>(vp.Width)  - panelW - g_cfg.hudOffsetRight;
-    const float py = static_cast<float>(vp.Height) - panelH - g_cfg.hudOffsetBottom;
 
-    // Background panel (turns red top bar when hitting gear speed cap)
-    DrawRect(dev, px, py, panelW, panelH, 0xCC111318);
-    DrawRect(dev, px, py, panelW, 3.0f * s, g_telemetry.hitLimiter ? 0xFFFF3B3B : 0xFF2B90FF);
+    // Geometry: Initial D Arcade circle on the left, speed + 3 straight bars on the right
+    const float rOuter = 68.0f * s;
+    const float rInner = 54.0f * s;
+    const float rightAreaW = 148.0f * s;
+    const float cx = static_cast<float>(vp.Width) - rightAreaW - rOuter - g_cfg.hudOffsetRight;
+    const float cy = static_cast<float>(vp.Height) - rOuter - g_cfg.hudOffsetBottom - 10.0f * s;
 
-    // Gear badge
+    // 1. Circular dark dial backing
+    DrawFilledCircle(dev, cx, cy, rOuter + 6.0f * s, 48, 0xCC0D1017);
+
+    // 2. Track arc (sweeps from bottom-left 135 deg clockwise over top to bottom-right 405 deg)
+    const float startDeg = 135.0f;
+    const float sweepDeg = 270.0f;
+    DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg, startDeg + sweepDeg, 48, 0xAA232936);
+
+    // 3. Redline zone (last 20% of arc)
+    DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg + sweepDeg * 0.80f, startDeg + sweepDeg, 16, 0x66FF2B2B);
+
+    // 4. Live RPM arc fill (cyan -> white -> amber -> red)
+    float rpm = std::clamp(g_telemetry.rpmNorm, 0.0f, 1.0f);
+    if (g_telemetry.hitLimiter) rpm = 0.98f;
+    DWORD arcCol = (rpm >= 0.82f || g_telemetry.hitLimiter) ? 0xFFFF3030 :
+                   (rpm >= 0.65f) ? 0xFFFFAA22 : 0xFF33B8FF;
+    DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg, startDeg + sweepDeg * rpm, 48, arcCol);
+
+    // 5. Big smooth Gear letter centered inside circle
     char gearStr[2] = { 'N', 0 };
     if (g_telemetry.gear == -1) gearStr[0] = 'R';
     else if (g_telemetry.gear >= 1 && g_telemetry.gear <= 6) gearStr[0] = static_cast<char>('0' + g_telemetry.gear);
+    DWORD gearCol = (g_telemetry.gear == -1) ? 0xFFFF4D4D : (g_telemetry.hitLimiter ? 0xFFFFCC33 : 0xFFFFFFFF);
+    DrawSmoothText(dev, cx - 14.0f * s, cy - 26.0f * s, 2.0f * s, gearCol, gearStr);
 
-    DrawRect(dev, px + 10 * s, py + 14 * s, 44 * s, 54 * s, g_telemetry.hitLimiter ? 0xEE551B1B : 0xEE1E232E);
-    DWORD gearCol = (g_telemetry.gear == -1) ? 0xFFFF5555 : (g_telemetry.hitLimiter ? 0xFFFFC83B : 0xFFFFFFFF);
-    DrawText(dev, px + 20 * s, py + 25 * s, 4.5f * s, gearCol, gearStr);
+    // Subtle RPM label at bottom of circle
+    char rpmBuf[16];
+    sprintf_s(rpmBuf, "%4.0f", rpm * 8000.0f);
+    DrawSmoothText(dev, cx - 18.0f * s, cy + 28.0f * s, 0.62f * s, 0xFFB5C0D0, rpmBuf);
 
-    // Speed readout
+    // 6. Right-side readout: Speed (KM/H) next to the circle
+    const float rx = cx + rOuter + 18.0f * s;
+    const float ry = cy - 42.0f * s;
+    DrawRect(dev, rx - 8.0f * s, ry - 12.0f * s, 138.0f * s, 108.0f * s, 0xCC0D1017);
+    DrawRect(dev, rx - 8.0f * s, ry - 12.0f * s, 138.0f * s, 2.5f * s, g_telemetry.hitLimiter ? 0xFFFF3030 : 0xFF33B8FF);
+
     char spdBuf[16];
     sprintf_s(spdBuf, "%3.0f", g_telemetry.speedKmh);
-    DrawText(dev, px + 64 * s, py + 18 * s, 4.0f * s, 0xFFFFFFFF, spdBuf);
-    DrawText(dev, px + 66 * s, py + 52 * s, 1.5f * s, 0xFF9AA4B2, "KM/H");
+    DrawSmoothText(dev, rx, ry - 2.0f * s, 1.35f * s, 0xFFFFFFFF, spdBuf);
+    DrawSmoothText(dev, rx + 4.0f * s, ry + 34.0f * s, 0.62f * s, 0xFF9AA4B2, "KM/H");
 
-    // Pedal vertical bars (Clutch = Blue, Brake = Red, Throttle = Green)
-    const float barBaseY = py + 82 * s;
-    const float barH     = 64 * s;
-    const float barW     = 14 * s;
-    const float bStartX  = px + panelW - 64 * s;
-
-    auto drawPedal = [&](float bx, float val, DWORD col, const char* lbl) {
-        DrawRect(dev, bx, barBaseY - barH, barW, barH, 0xAA252A34);
-        float fillH = std::clamp(val, 0.0f, 1.0f) * barH;
-        DrawRect(dev, bx, barBaseY - fillH, barW, fillH, col);
-        DrawText(dev, bx + 3 * s, barBaseY + 3 * s, 1.2f * s, 0xFFB0B8C5, lbl);
+    // 7. Three sleek straight vertical pedal bars on the right side (C / B / T)
+    const float barBaseY = ry + 78.0f * s;
+    const float barH     = 72.0f * s;
+    const float barW     = 11.0f * s;
+    const float barX0    = rx + 78.0f * s;
+    auto drawBar = [&](float bx, float val, DWORD col, const char* lbl) {
+        DrawRect(dev, bx, barBaseY - barH, barW, barH, 0xAA232936);
+        float fh = std::clamp(val, 0.0f, 1.0f) * barH;
+        DrawRect(dev, bx, barBaseY - fh, barW, fh, col);
+        DrawSmoothText(dev, bx + 1.0f * s, barBaseY + 2.0f * s, 0.45f * s, 0xFF9AA4B2, lbl);
     };
-    drawPedal(bStartX +  0 * s, g_telemetry.clutch,   0xFF3DA5FF, "C");
-    drawPedal(bStartX + 20 * s, g_telemetry.brake,    0xFFFF4545, "B");
-    drawPedal(bStartX + 40 * s, g_telemetry.throttle, 0xFF3BE374, "T");
+    drawBar(barX0 +  0.0f * s, g_telemetry.clutch,   0xFF3DA5FF, "C");
+    drawBar(barX0 + 16.0f * s, g_telemetry.brake,    0xFFFF4545, "B");
+    drawBar(barX0 + 32.0f * s, g_telemetry.throttle, 0xFF3BE374, "T");
 
-    // Steering indicator bar
-    const float stX = px + 10 * s;
-    const float stY = py + 100 * s;
-    const float stW = panelW - 20 * s;
-    const float stH = 6 * s;
-    DrawRect(dev, stX, stY, stW, stH, 0xAA252A34);
-    DrawRect(dev, stX + stW * 0.5f - 1.0f * s, stY - 1.0f * s, 2.0f * s, stH + 2.0f * s, 0xFF8892A0);
-    float markerX = stX + (g_telemetry.steer * 0.5f + 0.5f) * stW - 3.0f * s;
-    DrawRect(dev, markerX, stY - 1.0f * s, 6.0f * s, stH + 2.0f * s, 0xFFFFFFFF);
-
-    // Dynamic H-shifter gate badge above HUD panel matching car handling gear count
-    // 4 gears (e.g. Bobcat):  1 2 X / N / 3 4 X
-    // 5 gears:                1 2 3 / N / 4 5 X
-    // 6 gears (sports car):   1 2 3 / N / 4 5 6
+    // 8. Real G27 H-shifter gate diagram above the right panel (1 3 5 / N/R / 2 4 6)
     const int mg = std::clamp(g_telemetry.maxGears, 1, 6);
-    const float gx = px + panelW - 76 * s;
-    const float gy = py - 58 * s;
-    DrawRect(dev, gx, gy, 76 * s, 52 * s, 0xCC111318);
-    DrawRect(dev, gx, gy, 76 * s, 2 * s, 0xFF2B90FF);
+    const float gx = rx - 8.0f * s;
+    const float gy = ry - 68.0f * s;
+    DrawRect(dev, gx, gy, 84.0f * s, 50.0f * s, 0xCC0D1017);
+    DrawRect(dev, gx, gy, 84.0f * s, 2.0f * s, 0xFF33B8FF);
 
-    char topRow[3], botRow[3];
-    if (mg <= 4) {
-        topRow[0] = '1'; topRow[1] = '2'; topRow[2] = 'X';
-        botRow[0] = (mg >= 3) ? '3' : 'X';
-        botRow[1] = (mg >= 4) ? '4' : 'X';
-        botRow[2] = 'X';
-    } else {
-        topRow[0] = '1'; topRow[1] = '2'; topRow[2] = '3';
-        botRow[0] = '4';
-        botRow[1] = (mg >= 5) ? '5' : 'X';
-        botRow[2] = (mg >= 6) ? '6' : 'X';
-    }
+    char topRow[3] = { '1', (mg >= 3) ? '3' : 'X', (mg >= 5) ? '5' : 'X' };
+    char botRow[3] = { (mg >= 2) ? '2' : 'X', (mg >= 4) ? '4' : 'X', (mg >= 6) ? '6' : 'X' };
 
     auto drawGateSlot = [&](float sx, float sy, char ch) {
         char buf[2] = { ch, 0 };
         bool locked = (ch == 'X');
         bool active = (!locked && g_telemetry.gear >= 1 && ch == static_cast<char>('0' + g_telemetry.gear));
-        DWORD col = locked ? 0xFF663333 : (active ? 0xFF3BE374 : 0xFFB0B8C5);
-        DrawText(dev, sx, sy, 1.5f * s, col, buf);
+        DWORD col = locked ? 0xFF703333 : (active ? 0xFF3BE374 : 0xFFC0CAD8);
+        DrawSmoothText(dev, sx, sy, 0.56f * s, col, buf);
     };
-
     for (int i = 0; i < 3; ++i) {
-        drawGateSlot(gx + (10 + i * 22) * s, gy + 7 * s,  topRow[i]);
-        drawGateSlot(gx + (10 + i * 22) * s, gy + 36 * s, botRow[i]);
+        drawGateSlot(gx + (10.0f + i * 26.0f) * s, gy + 4.0f * s,  topRow[i]);
+        drawGateSlot(gx + (10.0f + i * 26.0f) * s, gy + 32.0f * s, botRow[i]);
     }
-    DWORD nCol = (g_telemetry.gear == 0) ? 0xFF2B90FF : (g_telemetry.gear == -1 ? 0xFFFF5555 : 0xFF778090);
-    DrawText(dev, gx + 32 * s, gy + 21 * s, 1.4f * s, nCol, (g_telemetry.gear == -1) ? "R" : "N");
+    DWORD nrCol = (g_telemetry.gear == -1) ? 0xFFFF4D4D : (g_telemetry.gear == 0 ? 0xFF33B8FF : 0xFF778090);
+    DrawSmoothText(dev, gx + 28.0f * s, gy + 18.0f * s, 0.50f * s, nrCol, (g_telemetry.gear == -1) ? "R" : "N/R");
 
     if (g_telemetry.ffbTestActive) {
-        DrawRect(dev, px, py - 20 * s, 96 * s, 18 * s, 0xEEFF9800);
-        DrawText(dev, px + 6 * s, py - 16 * s, 1.5f * s, 0xFF111111, "FFB TEST");
+        DrawRect(dev, cx - 42.0f * s, cy - rOuter - 28.0f * s, 84.0f * s, 18.0f * s, 0xEEFF9800);
+        DrawSmoothText(dev, cx - 34.0f * s, cy - rOuter - 27.0f * s, 0.55f * s, 0xFF111111, "FFB TEST");
     }
 
     sb->Apply();
@@ -1194,6 +1309,25 @@ static PadBoolFn_t  orig_ExitVehicleJustDown = nullptr;
 static void __cdecl Hook_UpdatePads() {
     orig_UpdatePads();
     PollWheel();
+
+    // Suppress GTA SA's native joystick reading of resting G27 pedals (+32767)
+    // and lock car camera (Vice City style) by zeroing CPad::NewState analog stick axes.
+    void* pad0 = GTASA::GetPad0();
+    if (pad0 && g_telemetry.deviceReady) {
+        auto* sticks = reinterpret_cast<int16_t*>(pad0); // CControllerState at offset 0x00: LX, LY, RX, RY
+        bool kbdMove = (GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState('S') & 0x8000) ||
+                       (GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState('D') & 0x8000) ||
+                       (GetAsyncKeyState(VK_UP) & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000) ||
+                       (GetAsyncKeyState(VK_LEFT) & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000);
+        if (g_cfg.blockNativeJoystickAxes && !kbdMove) {
+            sticks[0] = 0; // LeftStickX
+            sticks[1] = 0; // LeftStickY (fixes CJ walking backward on foot!)
+        }
+        if (g_cfg.lockCarCamera && g_telemetry.inVehicle) {
+            sticks[2] = 0; // RightStickX (fixes camera spinning from resting RZ pedal!)
+            sticks[3] = 0; // RightStickY
+        }
+    }
 }
 
 static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
@@ -1305,7 +1439,7 @@ static DWORD WINAPI InitThread(LPVOID hMod) {
     g_logPath = dir + "LogiWheelSA.log";
 
     LoadConfig();
-    LogMsg("=== LogiWheelSA Handling Gearbox + Dynamic FFB + HUD starting ===");
+    LogMsg("=== LogiWheelSA Initial D Arcade HUD + Handling Gearbox starting ===");
     LogMsg("INI: %s", g_iniPath.c_str());
 
     if (!g_cfg.enabled) {
@@ -1325,6 +1459,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
+        if (g_fontTex) { g_fontTex->Release(); g_fontTex = nullptr; }
         ReleaseFFB();
         if (g_wheel) { g_wheel->Unacquire(); g_wheel->Release(); g_wheel = nullptr; }
         if (g_di)    { g_di->Release(); g_di = nullptr; }

@@ -1,104 +1,53 @@
 cmake_minimum_required(VERSION 3.16)
-
 project(LogiWheelSA LANGUAGES C CXX)
 
-
-
 set(CMAKE_CXX_STANDARD 17)
-
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-
-
 # Statically link MSVC runtime so users don't need extra DLLs
-
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
-
-
 # Allow FetchContent_Populate on CMake 3.30+ / 4.x so we compile MinHook C sources directly
-
 if(POLICY CMP0169)
-
     cmake_policy(SET CMP0169 OLD)
-
 endif()
-
-
 
 include(FetchContent)
-
 FetchContent_Declare(
-
     minhook
-
     GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
-
     GIT_TAG        v1.3.3
-
 )
-
 FetchContent_GetProperties(minhook)
-
 if(NOT minhook_POPULATED)
-
     FetchContent_Populate(minhook)
-
 endif()
 
-
-
 add_library(LogiWheelSA SHARED
-
     LogiWheelSA_Fixed.cpp
-
     ${minhook_SOURCE_DIR}/src/buffer.c
-
     ${minhook_SOURCE_DIR}/src/hook.c
-
     ${minhook_SOURCE_DIR}/src/trampoline.c
-
     ${minhook_SOURCE_DIR}/src/hde/hde32.c
-
 )
-
-
 
 target_include_directories(LogiWheelSA PRIVATE
-
     ${minhook_SOURCE_DIR}/include
-
     ${minhook_SOURCE_DIR}/src
-
 )
-
-
 
 target_link_libraries(LogiWheelSA PRIVATE
-
     dinput8
-
     dxguid
-
     d3d9
-
     user32
-
+    gdi32
     kernel32
-
 )
-
-
 
 # Output LogiWheelSA.asi directly
-
 set_target_properties(LogiWheelSA PROPERTIES
-
     PREFIX ""
-
     SUFFIX ".asi"
-
     OUTPUT_NAME "LogiWheelSA"
-
 )
-

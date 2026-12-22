@@ -1,11 +1,65 @@
-// LogiWheelSA_Fixed.cpp
-// GTA San Andreas 1.0 US steering wheel ASI mod (Logitech G27 + D3D9 HUD)
-// Direct CVehicle input injection + CPad hooks + safe manual gearbox speed caps.
+// ============================================================================
+// HANDOFF NOTES FOR NEXT GEMINI INSTANCE (READ FIRST - ZERO HALLUCINATION)
+// ============================================================================
+// STANDING USER RULE: Start every reply with "Kirk".
+// BUILD REPO: GitHub Actions on public repo Bignoob669/gta-sa-gearbox
+//   Workflow: windows-latest, -A Win32 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", Release.
+//   CMakeLists.txt compiles MinHook v1.3.3 C sources directly + links d3d9.
 //
-// Dependencies (Win32 / x86 build):
-//   - DirectInput 8 (dinput8.lib, dxguid.lib)
-//   - Direct3D 9 (d3d9.lib)
-//   - MinHook v1.3.3 (compiled directly via CMakeLists.txt)
+// VERIFIED GAME & HARDWARE:
+//   - GTA SA 1.0 US (0x401000=0x16197BE9, 0x82457C=0x94BF)
+//   - Path: C:\GAME\Steam\steamapps\common\Grand Theft Auto San Andreas\
+//   - Wheel: Logitech G27 Racing Wheel USB (DirectInput 8)
+//     * Steer:    X axis   (-32768..32767)
+//     * Throttle: Y axis   (32767 released -> -32768 floored, Invert=1)
+//     * Brake:    RZ axis  (32767 released -> -32768 floored, Invert=1)
+//     * Clutch:   SL1 (S1) (32767 released -> -32768 floored, Invert=1; S0 stays 0)
+//     * Shifter (0-based DirectInput rgbButtons[]):
+//       8 = Camera ('V'), 9-14 = Gears 1-6, 15 = Reverse, Horn = NONE
+//
+// VERIFIED WORKING (confirmed by LogiWheelSA.log @ 03:45:03):
+//   - SetCooperativeLevel(hwnd=0x00320AD2, DISCL_EXCLUSIVE|DISCL_FOREGROUND) hr=0x00000000
+//   - D3D9 EndScene HUD hook (vtable[42] on *(IDirect3DDevice9**)0xC97C28) renders cleanly
+//   - FFB CreateEffect(Spring/Damper/ConstantForce/Sine) hr=0x00000000, F10 test turns wheel
+//   - Gear/pedal/clutch axis reading + speed readout (CPhysical::m_vecMoveSpeed 0x44 * 180)
+//   - [03:45:38.927] DIRECT WRITE HIT: steerRad=-0.02 gas=0.12 brk=0.00
+//
+// PROVEN ROOT CAUSE WHY CAR IGNORES WHEEL/CLUTCH/GEAR CAPS (FROM 03:45:03 LOG):
+//   1. CPad hooks (0x53FB80 GetSteeringLR, 0x5403F0 GetAccelerate, 0x540080 GetBrake)
+//      are NEVER HIT during gameplay on this setup (0 hits across all logs).
+//   2. Writing CVehicle::m_fSteerAngle (0x494), m_fGasPedal (0x49C), m_fBreakPedal (0x4A0)
+//      inside CPad::UpdatePads (0x541DD0) runs TOO EARLY in the frame.
+//      Immediately after UpdatePads() returns, CAutomobile::ProcessControl() calls
+//      ProcessControlInputs(), which reads the keyboard/pad and OVERWRITES those 3 floats.
+//   3. Log proof:
+//      - 03:45:25-38: gear=0 gas=0.00, yet speed climbs 0 -> 90.4 km/h (keyboard W wins).
+//      - 03:45:41-43: gear=1 thr=1.00 gas=1.00 steer=-1.00, yet speed stays 0.0 km/h.
+//      - 03:45:56-00: gear=2 spd=87.1/85 gas=0.00, yet speed climbs to 97.0 km/h.
+//      - 03:46:18:    clu=0.61 gas=0.00, yet speed climbs 68.0 -> 74.5 km/h.
+//
+// USER DEMANDS / REQUIREMENTS:
+//   1. Wheel steering, throttle, brake must actually control the car in-game.
+//   2. Neutral (gear=0) must block ALL acceleration (even if pressing keyboard W).
+//   3. Clutch MUST be pressed to shift into gears 1-6 or R (RequireClutch=1).
+//   4. Pressing clutch past BitePoint (0.35) must void ALL acceleration (forward & reverse).
+//   5. Real per-gear speed caps (Gear1MaxKmh..Gear6MaxKmh, ReverseMaxKmh) must actually stop accel.
+//   6. NO unsafe writes to CVehicle::m_nCurrentGear (0x4B4) - that crashed on Reverse (btn 15).
+//      Use negative m_fGasPedal for Reverse.
+//   7. Dynamic FFB like the original mod (smashing lamps/walls kicks wheel + rumble; cornering pull).
+//      Works even when driving with WASD (reads live CVehicle velocity delta & steer angle).
+//   8. Built-in D3D9 HUD, logging, INI config, F10 FFB test, arcade feel (no complex RPM physics yet).
+//   9. To save credits: do NOT regenerate full .cpp every reply; only update when requested.
+//
+// EXACT NEXT FIX FOR NEXT INSTANCE:
+//   - Do NOT write CVehicle controls inside CPad::UpdatePads().
+//   - Instead, hook CAutomobile::ProcessControlInputs (verified 1.0 US address from original
+//     Hex-Rays dump or plugin-sdk) OR hook CAutomobile::ProcessControl and overwrite
+//     m_fSteerAngle (0x494), m_fGasPedal (0x49C), m_fBreakPedal (0x4A0) RIGHT AFTER
+//     ProcessControlInputs() completes (before ProcessCarWheelPair() applies physics).
+//   - Also verify whether CPad::NewState fields should be zeroed for steering/gas/brake when
+//     wheel control is active so keyboard W doesn't fight the wheel or bypass Neutral/Clutch/Caps.
+//   - DO NOT invent/guess unverified GTA SA hex addresses.
+// ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -61,6 +115,12 @@ namespace GTASA {
     static constexpr uintptr_t VEH_STEER_ANGLE        = 0x494;    // float (radians; + = left, - = right)
     static constexpr uintptr_t VEH_GAS_PEDAL          = 0x49C;    // float (-1.0 reverse .. +1.0 forward)
     static constexpr uintptr_t VEH_BRAKE_PEDAL        = 0x4A0;    // float (0.0 .. 1.0)
+    static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;    // tHandlingData* (plugin-sdk verified)
+    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData (0x30 + 0x58 = 0x88 max vel)
+    static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x48;     // char 'F', 'R', '4'
+    static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x49;     // char 'P', 'D', 'E'
+    static constexpr uintptr_t TRANS_NUM_GEARS        = 0x4A;     // uint8_t (1..6)
+    static constexpr uintptr_t TRANS_MAX_GEAR_VEL     = 0x58;     // float (0x30+0x58=0x88)
 
     using GetPad_t        = void* (__cdecl*)(int padNum);
     using FindPlayerVeh_t = void* (__cdecl*)(int playerId, bool bIncludeRemote);
@@ -114,6 +174,7 @@ struct WheelTelemetry {
     float brake;        //  0.0 ..  1.0
     float clutch;       //  0.0 ..  1.0
     int   gear;         // -1 = R, 0 = N, 1..6 = forward gears
+    int   maxGears;     // 1..6 from vehicle handling data
     float speedKmh;
     float gearMaxKmh;
     bool  hitLimiter;
@@ -664,9 +725,68 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
 // ============================================================================
 // Safe Manual Gearbox (NO unsafe writes to m_nCurrentGear 0x4B4!)
 // ============================================================================
-static int g_currentGear = 0;
+static int   g_currentGear   = 0;
+static int   g_carMaxGears   = 6;
+static void* g_lastVehPtr    = nullptr;
+static float g_carGearCaps[7] = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
+
+// Higher gears accelerate slower (real-world torque multiplication curve)
+static const float kGearTorque[7] = { 0.0f, 1.00f, 0.78f, 0.58f, 0.42f, 0.30f, 0.22f };
+static constexpr float kReverseTorque = 0.75f;
+
+static void RefreshVehicleHandling(void* veh) {
+    if (!veh) {
+        g_lastVehPtr = nullptr;
+        g_carMaxGears = 6;
+        return;
+    }
+    if (veh == g_lastVehPtr) return;
+    g_lastVehPtr = veh;
+
+    // Reset defaults from INI
+    g_carMaxGears = 6;
+    for (int i = 1; i <= 6; ++i) g_carGearCaps[i] = g_cfg.gearMaxKmh[i];
+
+    uintptr_t v = reinterpret_cast<uintptr_t>(veh);
+    uintptr_t handling = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_HANDLING_PTR);
+    if (!handling || handling < 0x10000) return;
+
+    uintptr_t trans = handling + GTASA::HANDLING_TRANS_BASE;
+    char driveType  = *reinterpret_cast<char*>(trans + GTASA::TRANS_DRIVE_TYPE);
+    char engineType = *reinterpret_cast<char*>(trans + GTASA::TRANS_ENGINE_TYPE);
+    uint8_t nGears  = *reinterpret_cast<uint8_t*>(trans + GTASA::TRANS_NUM_GEARS);
+
+    bool validDrive  = (driveType == 'F' || driveType == 'R' || driveType == '4');
+    bool validEngine = (engineType == 'P' || engineType == 'D' || engineType == 'E');
+
+    if (validDrive && validEngine && nGears >= 1 && nGears <= 6) {
+        g_carMaxGears = static_cast<int>(nGears);
+        // Read per-gear max velocity from m_aGears[0..nGears] (each tTransmissionGear = 12 bytes, float at +0)
+        // Use safe sanity range so bad entries never lock the car at 0 km/h
+        for (int g = 1; g <= g_carMaxGears; ++g) {
+            float gearMaxRaw = *reinterpret_cast<float*>(trans + (g - 1) * 12);
+            float gearKmh = gearMaxRaw * 180.0f;
+            if (gearKmh >= 18.0f && gearKmh <= 320.0f) {
+                g_carGearCaps[g] = gearKmh;
+            }
+        }
+        LogMsg("Handling loaded: drive=%c eng=%c gears=%d | caps: 1=%.0f 2=%.0f 3=%.0f 4=%.0f 5=%.0f 6=%.0f",
+               driveType, engineType, g_carMaxGears,
+               g_carGearCaps[1], g_carGearCaps[2], g_carGearCaps[3],
+               g_carGearCaps[4], g_carGearCaps[5], g_carGearCaps[6]);
+    } else {
+        LogMsg("Handling check skipped (drive=0x%02X eng=0x%02X nGears=%u); using INI defaults (6 gears).",
+               static_cast<unsigned char>(driveType), static_cast<unsigned char>(engineType), nGears);
+    }
+
+    // Clamp current gear if user hopped into a car with fewer gears
+    if (g_currentGear > g_carMaxGears) g_currentGear = 0;
+}
 
 static void UpdateGearboxAndVehicle(void* veh) {
+    RefreshVehicleHandling(veh);
+    g_telemetry.maxGears = g_carMaxGears;
+
     if (g_cfg.gearboxEnabled) {
         int desiredGear = 0;
         if      (IsButtonDown(g_cfg.btnGear1))       desiredGear = 1;
@@ -676,6 +796,11 @@ static void UpdateGearboxAndVehicle(void* veh) {
         else if (IsButtonDown(g_cfg.btnGear5))       desiredGear = 5;
         else if (IsButtonDown(g_cfg.btnGear6))       desiredGear = 6;
         else if (IsButtonDown(g_cfg.btnGearReverse)) desiredGear = -1;
+
+        // Lock out gears above this vehicle's handling gear count (e.g. 5 & 6 blocked on a 4-speed Bobcat)
+        if (desiredGear > g_carMaxGears) {
+            desiredGear = g_currentGear; // ignore invalid gate slot
+        }
 
         bool clutchAllows = !g_cfg.requireClutchForShift || (g_telemetry.clutch > g_cfg.clutchBitePoint);
         if (desiredGear != g_currentGear && (clutchAllows || desiredGear == 0)) {
@@ -687,7 +812,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
                                (g_currentGear == 3)  ? "3" :
                                (g_currentGear == 4)  ? "4" :
                                (g_currentGear == 5)  ? "5" : "6";
-            LogMsg("Gear changed -> %s (clutch=%.2f)", name, g_telemetry.clutch);
+            LogMsg("Gear changed -> %s/%d (clutch=%.2f)", name, g_carMaxGears, g_telemetry.clutch);
         }
     }
     g_telemetry.gear = g_currentGear;
@@ -718,14 +843,17 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 gas = 0.0f;
                 hitLimit = true;
             } else {
-                // Negative m_fGasPedal = smooth reverse in GTA SA!
-                gas = -g_telemetry.throttle;
+                // Negative m_fGasPedal = smooth reverse in GTA SA (scaled for torque)
+                gas = -g_telemetry.throttle * kReverseTorque;
             }
         } else if (g_currentGear >= 1 && g_currentGear <= 6) {
-            gearMax = g_cfg.gearMaxKmh[g_currentGear];
+            gearMax = g_carGearCaps[g_currentGear];
             if (speedKmh >= gearMax) {
                 gas = 0.0f;
                 hitLimit = true;
+            } else {
+                // Real torque scaling: lower gears pull harder, higher gears accelerate slower
+                gas = g_telemetry.throttle * kGearTorque[g_currentGear];
             }
         }
     }
@@ -802,6 +930,7 @@ static const Glyph kFont[] = {
     {'E', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}},
     {'S', {0x0E,0x11,0x10,0x0E,0x01,0x11,0x0E}},
     {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}},
+    {'X', {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}},
     {'/', {0x01,0x01,0x02,0x04,0x08,0x10,0x10}},
     {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
 };
@@ -906,6 +1035,44 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     DrawRect(dev, stX + stW * 0.5f - 1.0f * s, stY - 1.0f * s, 2.0f * s, stH + 2.0f * s, 0xFF8892A0);
     float markerX = stX + (g_telemetry.steer * 0.5f + 0.5f) * stW - 3.0f * s;
     DrawRect(dev, markerX, stY - 1.0f * s, 6.0f * s, stH + 2.0f * s, 0xFFFFFFFF);
+
+    // Dynamic H-shifter gate badge above HUD panel matching car handling gear count
+    // 4 gears (e.g. Bobcat):  1 2 X / N / 3 4 X
+    // 5 gears:                1 2 3 / N / 4 5 X
+    // 6 gears (sports car):   1 2 3 / N / 4 5 6
+    const int mg = std::clamp(g_telemetry.maxGears, 1, 6);
+    const float gx = px + panelW - 76 * s;
+    const float gy = py - 58 * s;
+    DrawRect(dev, gx, gy, 76 * s, 52 * s, 0xCC111318);
+    DrawRect(dev, gx, gy, 76 * s, 2 * s, 0xFF2B90FF);
+
+    char topRow[3], botRow[3];
+    if (mg <= 4) {
+        topRow[0] = '1'; topRow[1] = '2'; topRow[2] = 'X';
+        botRow[0] = (mg >= 3) ? '3' : 'X';
+        botRow[1] = (mg >= 4) ? '4' : 'X';
+        botRow[2] = 'X';
+    } else {
+        topRow[0] = '1'; topRow[1] = '2'; topRow[2] = '3';
+        botRow[0] = '4';
+        botRow[1] = (mg >= 5) ? '5' : 'X';
+        botRow[2] = (mg >= 6) ? '6' : 'X';
+    }
+
+    auto drawGateSlot = [&](float sx, float sy, char ch) {
+        char buf[2] = { ch, 0 };
+        bool locked = (ch == 'X');
+        bool active = (!locked && g_telemetry.gear >= 1 && ch == static_cast<char>('0' + g_telemetry.gear));
+        DWORD col = locked ? 0xFF663333 : (active ? 0xFF3BE374 : 0xFFB0B8C5);
+        DrawText(dev, sx, sy, 1.5f * s, col, buf);
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        drawGateSlot(gx + (10 + i * 22) * s, gy + 7 * s,  topRow[i]);
+        drawGateSlot(gx + (10 + i * 22) * s, gy + 36 * s, botRow[i]);
+    }
+    DWORD nCol = (g_telemetry.gear == 0) ? 0xFF2B90FF : (g_telemetry.gear == -1 ? 0xFFFF5555 : 0xFF778090);
+    DrawText(dev, gx + 32 * s, gy + 21 * s, 1.4f * s, nCol, (g_telemetry.gear == -1) ? "R" : "N");
 
     if (g_telemetry.ffbTestActive) {
         DrawRect(dev, px, py - 20 * s, 96 * s, 18 * s, 0xEEFF9800);
@@ -1138,7 +1305,7 @@ static DWORD WINAPI InitThread(LPVOID hMod) {
     g_logPath = dir + "LogiWheelSA.log";
 
     LoadConfig();
-    LogMsg("=== LogiWheelSA Direct Vehicle Control + HUD starting ===");
+    LogMsg("=== LogiWheelSA Handling Gearbox + Dynamic FFB + HUD starting ===");
     LogMsg("INI: %s", g_iniPath.c_str());
 
     if (!g_cfg.enabled) {

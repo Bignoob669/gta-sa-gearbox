@@ -585,9 +585,80 @@ static void UpdateFFB(bool inVehicle, float speedKmh) {
         ? (g_cfg.ffbCentering + std::min(1.0f, speedKmh / 140.0f) * g_cfg.ffbCenteringSpeedGain)
         : static_cast<float>(g_cfg.ffbOnFootCentering);
 
-    float scaled = baseSpring * (static_cast<float>(g_cfg.ffbStrength) / 100.0f) * 100.0f;
+    // Dynamic FFB from live CVehicle velocity (works with BOTH wheel and WASD)
+    static bool  s_hasPrevVel   = false;
+    static float s_prevVx       = 0.0f;
+    static float s_prevVy       = 0.0f;
+    static float s_prevVz       = 0.0f;
+    static float s_prevSpeedKmh = 0.0f;
+    static DWORD s_lastTick     = 0;
+    static float s_impactForce  = 0.0f;
+    static DWORD s_lastRumbleMs = 0;
+
+    DWORD now = GetTickCount();
+    float dt = (s_lastTick > 0) ? std::clamp((now - s_lastTick) / 1000.0f, 0.004f, 0.1f) : 0.016f;
+    s_lastTick = now;
+
+    float constForce = 0.0f;
+    float strengthScale = std::clamp(static_cast<float>(g_cfg.ffbStrength) / 100.0f, 0.0f, 2.0f);
+
+    if (inVehicle && g_telemetry.inVehicle) {
+        void* veh = GTASA::FindPlayerVehicle();
+        if (veh) {
+            uintptr_t v = reinterpret_cast<uintptr_t>(veh);
+            float vx = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 0);
+            float vy = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 4);
+            float vz = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 8);
+            float steerRad = *reinterpret_cast<float*>(v + GTASA::VEH_STEER_ANGLE);
+
+            if (s_hasPrevVel) {
+                float dvx = vx - s_prevVx;
+                float dvy = vy - s_prevVy;
+                float dvz = vz - s_prevVz;
+                float dvMag = sqrtf(dvx * dvx + dvy * dvy + dvz * dvz) * 180.0f; // km/h delta
+                float dSpeed = s_prevSpeedKmh - speedKmh;
+
+                // Impact / lamp-smash jolt & rumble
+                if (dvMag > 8.0f || dSpeed > 7.0f) {
+                    float impact = std::min(1.0f, std::max(dvMag, dSpeed) / 35.0f);
+                    // Direction sign from horizontal velocity delta
+                    float sign = (dvx * vy - dvy * vx >= 0.0f) ? 1.0f : -1.0f;
+                    float kick = sign * impact * 8500.0f * strengthScale;
+                    if (fabsf(kick) > fabsf(s_impactForce)) {
+                        s_impactForce = kick;
+                    }
+                    if (now - s_lastRumbleMs > 120) {
+                        TriggerRumble(static_cast<DWORD>(std::clamp(impact * 8000.0f * strengthScale, 1500.0f, 9500.0f)),
+                                      static_cast<DWORD>(100 + impact * 220.0f));
+                        s_lastRumbleMs = now;
+                    }
+                }
+            }
+
+            s_prevVx = vx;
+            s_prevVy = vy;
+            s_prevVz = vz;
+            s_prevSpeedKmh = speedKmh;
+            s_hasPrevVel = true;
+
+            // Cornering / self-aligning pull proportional to speed and actual wheel steer angle
+            float speedFactor = std::min(1.0f, speedKmh / 100.0f);
+            float alignPull = steerRad * speedFactor * 4200.0f * strengthScale;
+            constForce += alignPull;
+        }
+    } else {
+        s_hasPrevVel = false;
+        s_impactForce = 0.0f;
+    }
+
+    // Smoothly decay impact kick so wheel snaps and recovers naturally
+    s_impactForce *= powf(0.08f, dt);
+    if (fabsf(s_impactForce) < 50.0f) s_impactForce = 0.0f;
+    constForce += s_impactForce;
+
+    float scaled = baseSpring * strengthScale * 100.0f;
     SetSpringGain(static_cast<LONG>(std::clamp(scaled, 0.0f, 10000.0f)));
-    SetConstantForce(0);
+    SetConstantForce(static_cast<LONG>(std::clamp(constForce, -10000.0f, 10000.0f)));
 }
 
 // ============================================================================
@@ -676,6 +747,11 @@ static void UpdateGearboxAndVehicle(void* veh) {
         *reinterpret_cast<float*>(v + GTASA::VEH_STEER_ANGLE) = steerRad;
         *reinterpret_cast<float*>(v + GTASA::VEH_GAS_PEDAL)   = gas;
         *reinterpret_cast<float*>(v + GTASA::VEH_BRAKE_PEDAL) = g_telemetry.brake;
+        static bool s_loggedDirect = false;
+        if (!s_loggedDirect && (fabsf(gas) > 0.05f || fabsf(g_telemetry.steer) > 0.1f)) {
+            s_loggedDirect = true;
+            LogMsg("DIRECT WRITE HIT: steerRad=%.2f gas=%.2f brk=%.2f", steerRad, gas, g_telemetry.brake);
+        }
     }
 }
 

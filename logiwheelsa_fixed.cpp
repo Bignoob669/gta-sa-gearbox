@@ -79,9 +79,14 @@ namespace GTASA {
     static constexpr uintptr_t VEH_STEER_ANGLE        = 0x494;    // float (radians; + = left, - = right)
     static constexpr uintptr_t VEH_GAS_PEDAL          = 0x49C;    // float (-1.0 reverse .. +1.0 forward)
     static constexpr uintptr_t VEH_BRAKE_PEDAL        = 0x4A0;    // float (0.0 .. 1.0)
+    static constexpr uintptr_t VEH_UPGRADES           = 0x43A;    // int16_t m_anUpgrades[15] (plugin-sdk verified)
     static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;    // tHandlingData*
     static constexpr uintptr_t VEH_SUBCLASS           = 0x594;    // uint32_t m_nVehicleSubClass (0=Auto, 1=MonsterTruck)
     static constexpr uintptr_t HANDLING_MASS          = 0x04;     // float m_fMass inside tHandlingData
+    static constexpr uintptr_t HANDLING_BRAKE_BIAS    = 0x98;     // float fBrakeBias (0=rear .. 1=front)
+    static constexpr uintptr_t HANDLING_SUSP_FORCE    = 0xAC;     // float fSuspensionForceLevel
+    static constexpr uintptr_t HANDLING_SUSP_DAMP     = 0xB0;     // float fSuspensionDampingLevel
+    static constexpr uintptr_t HANDLING_MONETARY_VAL  = 0xD8;     // uint32_t nMonetaryValue (handling.cfg)
     static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData
     static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x48;     // char 'F', 'R', '4'
     static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x49;     // char 'P', 'D', 'E'
@@ -172,6 +177,13 @@ struct WheelTelemetry {
     float gLon;         // Longitudinal G
     float boostBar;     // Live turbo pressure (-0.4 vac .. +MaxBoostBar)
     float boostNorm;    // 0.0 .. 1.0 gauge sweep
+    float brakeTempC;       // Average/peak rotor temperature (35 .. 900 C)
+    float brakeHeatNorm;    // 0.0 .. 1.0 peak heat bar
+    float wheelTempNorm[4]; // Per-wheel heat (0=FL, 1=FR, 2=RL, 3=RR)
+    bool  brakesMelting;    // True when >= melt temp
+    float aeroDownforce;// Installed aero downforce coeff (0.0 .. ~1.5)
+    float aeroDrag;     // Installed aero drag multiplier (1.0 = stock)
+    int   aeroParts;    // Number of detected aero tuning parts
 };
 
 static WheelTelemetry g_telemetry = {};
@@ -257,6 +269,18 @@ struct Config {
     float turboMaxBar                 = 1.2f;
     float turboSpoolRpm               = 0.36f;
     float turboBoostPower             = 0.20f;
+
+    // Brake Heat, Fade & Melting
+    bool  brakeHeatEnabled            = true;
+    float brakeHeatRate               = 1.35f;
+    float brakeCoolRate               = 1.00f;
+    float brakeFadeTempC              = 420.0f;
+    float brakeMeltTempC              = 700.0f;
+
+    // Component-Based Aerodynamics (reads CVehicle::m_anUpgrades[15])
+    bool  aeroEnabled                 = true;
+    float aeroDragScale               = 1.00f;
+    float aeroDownforceScale          = 1.00f;
 
     // Force Feedback
     bool  ffbEnabled                  = true;
@@ -414,6 +438,16 @@ static void LoadConfig() {
     g_cfg.turboMaxBar           = ReadIniFloat("Turbo", "MaxBoostBar", 1.2f);
     g_cfg.turboSpoolRpm         = ReadIniFloat("Turbo", "SpoolRpm", 0.36f);
     g_cfg.turboBoostPower       = ReadIniFloat("Turbo", "BoostPower", 0.20f);
+
+    g_cfg.brakeHeatEnabled      = ReadIniBool("Brakes", "HeatEnabled", true);
+    g_cfg.brakeHeatRate         = ReadIniFloat("Brakes", "HeatRate", 1.35f);
+    g_cfg.brakeCoolRate         = ReadIniFloat("Brakes", "CoolRate", 1.00f);
+    g_cfg.brakeFadeTempC        = ReadIniFloat("Brakes", "FadeTempC", 420.0f);
+    g_cfg.brakeMeltTempC        = ReadIniFloat("Brakes", "MeltTempC", 700.0f);
+
+    g_cfg.aeroEnabled           = ReadIniBool("Aero", "Enabled", true);
+    g_cfg.aeroDragScale         = ReadIniFloat("Aero", "DragScale", 1.00f);
+    g_cfg.aeroDownforceScale    = ReadIniFloat("Aero", "DownforceScale", 1.00f);
 
     g_cfg.ffbEnabled            = ReadIniBool("ForceFeedback", "Enabled", true);
     g_cfg.exclusiveMode         = ReadIniBool("ForceFeedback", "ExclusiveMode", true);
@@ -812,6 +846,21 @@ static float EngineTorqueCurve(float rpmNorm) {
     return std::max(0.60f, 1.00f - (rpmNorm - 0.82f) / 0.18f * 0.35f);     // tapers near redline
 }
 
+// Brake thermal state & component-based aero state (per current vehicle)
+static float g_brakeTempC      = 35.0f;
+static float g_wheelTempC[4]   = { 35.0f, 35.0f, 35.0f, 35.0f }; // FL, FR, RL, RR
+static uint32_t g_carValue     = 20000;
+static float g_carBrakeBias    = 0.55f;
+static float g_carSuspForce    = 1.2f;
+static float g_carSuspDamp     = 0.12f;
+static float g_aeroFrontDF     = 0.0f;
+static float g_aeroRearDF      = 0.0f;
+static float g_aeroDragMult    = 1.0f;
+static float g_aeroCoolBonus   = 1.0f;
+static int   g_aeroPartCount   = 0;
+static DWORD g_lastAeroScanMs  = 0;
+static uint32_t g_lastAeroSig  = 0;
+
 static void RefreshVehicleHandling(void* veh) {
     if (!veh) {
         g_lastVehPtr = nullptr;
@@ -830,6 +879,14 @@ static void RefreshVehicleHandling(void* veh) {
     g_carMaxGears = 6;
     g_carDriveType = 'R';
     g_carMassKg = 1500.0f;
+    g_brakeTempC = 35.0f;
+    for (int w = 0; w < 4; ++w) g_wheelTempC[w] = 35.0f;
+    g_carValue = 20000;
+    g_carBrakeBias = 0.55f;
+    g_carSuspForce = 1.2f;
+    g_carSuspDamp = 0.12f;
+    g_lastAeroSig = 0;
+    g_lastAeroScanMs = 0;
     for (int i = 1; i <= 6; ++i) g_carGearCaps[i] = g_cfg.gearMaxKmh[i];
 
     uintptr_t v = reinterpret_cast<uintptr_t>(veh);
@@ -838,6 +895,14 @@ static void RefreshVehicleHandling(void* veh) {
 
     float mass = *reinterpret_cast<float*>(handling + GTASA::HANDLING_MASS);
     if (mass >= 300.0f && mass <= 60000.0f) g_carMassKg = mass;
+    float bBias = *reinterpret_cast<float*>(handling + GTASA::HANDLING_BRAKE_BIAS);
+    if (bBias >= 0.1f && bBias <= 0.9f) g_carBrakeBias = bBias;
+    float sForce = *reinterpret_cast<float*>(handling + GTASA::HANDLING_SUSP_FORCE);
+    if (sForce >= 0.3f && sForce <= 5.0f) g_carSuspForce = sForce;
+    float sDamp = *reinterpret_cast<float*>(handling + GTASA::HANDLING_SUSP_DAMP);
+    if (sDamp >= 0.02f && sDamp <= 1.0f) g_carSuspDamp = sDamp;
+    uint32_t mVal = *reinterpret_cast<uint32_t*>(handling + GTASA::HANDLING_MONETARY_VAL);
+    if (mVal >= 1 && mVal <= 10000000) g_carValue = mVal;
 
     uintptr_t trans = handling + GTASA::HANDLING_TRANS_BASE;
     char driveType  = *reinterpret_cast<char*>(trans + GTASA::TRANS_DRIVE_TYPE);
@@ -870,6 +935,95 @@ static void RefreshVehicleHandling(void* veh) {
     if (g_currentGear > g_carMaxGears) g_currentGear = 0;
 }
 
+static void RefreshVehicleAero(void* veh, bool forceScan) {
+    if (!veh || !g_cfg.aeroEnabled) {
+        g_aeroFrontDF = 0.0f;
+        g_aeroRearDF = 0.0f;
+        g_aeroDragMult = 1.0f;
+        g_aeroCoolBonus = 1.0f;
+        g_aeroPartCount = 0;
+        return;
+    }
+    DWORD now = GetTickCount();
+    if (!forceScan && g_lastAeroScanMs > 0 && (now - g_lastAeroScanMs) < 1000) return;
+    g_lastAeroScanMs = now;
+
+    uintptr_t v = reinterpret_cast<uintptr_t>(veh);
+    const int16_t* upg = reinterpret_cast<const int16_t*>(v + GTASA::VEH_UPGRADES);
+
+    float frontDF = 0.0f, rearDF = 0.0f, dragAdd = 0.0f, coolAdd = 0.0f;
+    int spoilers = 0, frontBump = 0, rearDiff = 0, skirts = 0, vents = 0, softTop = 0;
+    uint32_t sig = 2166136261u;
+
+    for (int i = 0; i < 15; ++i) {
+        int id = static_cast<int>(upg[i]);
+        if (id < 1000 || id > 1193) continue;
+        sig = (sig ^ static_cast<uint32_t>(id + i * 31)) * 16777619u;
+
+        // Rear Spoilers / Wings (open.mp verified GTA SA component IDs)
+        switch (id) {
+            case 1015: case 1023: case 1049: case 1058:
+            case 1138: case 1147: case 1162: case 1164:
+                rearDF += 0.45f; dragAdd += 0.08f; ++spoilers;
+                break;
+            case 1000: case 1001: case 1002: case 1003:
+            case 1014: case 1016: case 1050: case 1060:
+            case 1139: case 1146: case 1158: case 1163:
+                rearDF += 0.26f; dragAdd += 0.04f; ++spoilers;
+                break;
+            // Front Bumpers / Splitters (Wheel Arch Angels)
+            case 1152: case 1153: case 1155: case 1157:
+            case 1160: case 1165: case 1166: case 1169:
+            case 1170: case 1171: case 1172: case 1173:
+                frontDF += 0.22f; dragAdd += 0.03f; ++frontBump; coolAdd += 0.12f;
+                break;
+            // Rear Bumpers / Diffusers (Wheel Arch Angels)
+            case 1140: case 1141: case 1148: case 1149:
+            case 1150: case 1151: case 1154: case 1156:
+            case 1159: case 1161: case 1167: case 1168:
+                rearDF += 0.14f; dragAdd -= 0.02f; ++rearDiff;
+                break;
+            // Side Skirts (underbody seal / ground effect)
+            case 1007: case 1017: case 1026: case 1027:
+            case 1030: case 1031: case 1036: case 1039:
+            case 1040: case 1041: case 1047: case 1048:
+            case 1051: case 1052: case 1056: case 1057:
+            case 1062: case 1063: case 1069: case 1070:
+            case 1071: case 1072: case 1090: case 1093:
+            case 1094: case 1095:
+                frontDF += 0.03f; rearDF += 0.04f; dragAdd -= 0.008f; ++skirts;
+                break;
+            // Roof Scoops / Vents (cooling + slight aero drag)
+            case 1006: case 1032: case 1033: case 1035:
+            case 1038: case 1053: case 1054: case 1055:
+            case 1061: case 1067: case 1068: case 1088:
+            case 1091:
+                dragAdd += 0.03f; coolAdd += 0.18f; ++vents;
+                break;
+            // Convertible / Soft-top roof (extra drag)
+            case 1103: case 1131:
+                dragAdd += 0.10f; ++softTop;
+                break;
+            default:
+                break;
+        }
+    }
+
+    g_aeroFrontDF   = std::clamp(frontDF, 0.0f, 0.8f);
+    g_aeroRearDF    = std::clamp(rearDF,  0.0f, 1.0f);
+    g_aeroDragMult  = std::clamp(1.0f + dragAdd, 0.88f, 1.45f);
+    g_aeroCoolBonus = std::clamp(1.0f + coolAdd, 1.0f, 1.60f);
+    g_aeroPartCount = spoilers + frontBump + rearDiff + skirts + vents + softTop;
+
+    if (forceScan || sig != g_lastAeroSig) {
+        g_lastAeroSig = sig;
+        LogMsg("Aero updated: spoiler=%d front=%d diff=%d skirts=%d vents=%d top=%d | DF=%.2f (F=%.2f R=%.2f) drag=%.2f cool=%.2f",
+               spoilers, frontBump, rearDiff, skirts, vents, softTop,
+               g_aeroFrontDF + g_aeroRearDF, g_aeroFrontDF, g_aeroRearDF,
+               g_aeroDragMult, g_aeroCoolBonus);
+    }
+}
+
 static void UpdateGearboxAndVehicle(void* veh) {
     static DWORD s_lastTick = 0;
     DWORD now = GetTickCount();
@@ -877,6 +1031,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
     s_lastTick = now;
 
     RefreshVehicleHandling(veh);
+    RefreshVehicleAero(veh, g_lastAeroScanMs == 0);
     g_telemetry.maxGears  = g_carMaxGears;
     g_telemetry.driveType = g_carDriveType;
     g_telemetry.carMassKg = g_carMassKg;
@@ -988,6 +1143,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
     static float s_rpmNorm = 0.11f;
     static float s_limiterTimer = 0.0f;
     const float idleNorm = std::clamp(g_cfg.idleRpm / std::max(3000.0f, g_cfg.redlineRpm), 0.08f, 0.20f);
+    float clutchCoupling = 1.0f;
 
     if (!g_engineOn) {
         s_rpmNorm = std::max(0.0f, s_rpmNorm - 1.8f * dt);
@@ -1013,6 +1169,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
             }
         }
 
+        clutchCoupling = coupling;
         // Blend decoupled engine speed (flywheel inertia) with wheel-coupled speed
         float targetRpm = freeTarget * (1.0f - coupling) + wheelTarget * coupling;
         float upRate   = (coupling < 0.5f) ? 4.2f : 7.5f;   // Free-rev climbs with flywheel inertia
@@ -1109,7 +1266,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         } else if (s_wasClutchSlip && g_telemetry.clutch < g_cfg.clutchBitePoint * 0.75f) {
             float rpmMismatch = s_peakFlyRpm - wheelRatioRpm;
             if (g_currentGear >= 1 && g_currentGear <= 3 && g_telemetry.throttle > 0.30f && rpmMismatch > 0.14f) {
-                s_slipTimer = 0.28f;
+                s_slipTimer = (speedKmh < 28.0f && s_peakFlyRpm > 0.62f) ? 0.42f : 0.28f;
                 s_slipStrength = std::clamp(rpmMismatch / 0.50f, 0.35f, 1.0f);
                 if (g_cfg.ffbEnabled) TriggerRumble(5200, 140);
                 LogMsg("FLYWHEEL SLIP: drive=%c gear=%d mismatch=%.2f", g_carDriveType, g_currentGear, rpmMismatch);
@@ -1125,17 +1282,18 @@ static void UpdateGearboxAndVehicle(void* veh) {
     if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 3 && !clutchPressed) {
         float steerDir = -g_telemetry.steer; // GTA SA turnZ: + = left, - = right
         float yawBias = (g_carDriveType == 'R') ? 1.00f : (g_carDriveType == '4' ? 0.42f : 0.0f);
-        if (yawBias > 0.0f && fabsf(steerDir) > 0.15f && speedKmh > 12.0f) {
+        if (yawBias > 0.0f && fabsf(steerDir) > 0.15f && speedKmh > 18.0f) {
             float yawAdd = 0.0f;
             if (s_slipTimer > 0.0f) {
                 float fade = s_slipTimer / 0.28f;
                 s_slipTimer = std::max(0.0f, s_slipTimer - dt);
-                yawAdd += steerDir * yawBias * 0.032f * s_slipStrength * fade * (dt * 60.0f);
+                yawAdd += steerDir * yawBias * 0.017f * s_slipStrength * fade * (dt * 60.0f);
             }
-            // Progressive high-RPM throttle oversteer (drift stays alive on gas)
+            // Progressive high-RPM throttle oversteer (tamed so low-speed donuts don't spin out)
             if (g_telemetry.throttle > 0.55f && s_rpmNorm > 0.62f) {
                 float overDrive = (g_telemetry.throttle - 0.55f) / 0.45f * (s_rpmNorm - 0.62f) / 0.38f;
-                yawAdd += steerDir * yawBias * 0.011f * overDrive * (dt * 60.0f);
+                float spdScale = std::clamp((speedKmh - 16.0f) / 38.0f, 0.25f, 1.0f);
+                yawAdd += steerDir * yawBias * 0.0055f * overDrive * spdScale * (dt * 60.0f);
             }
             if (fabsf(yawAdd) > 0.0001f) {
                 float* turnZ = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 8);
@@ -1173,16 +1331,43 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.gLat = s_gLatSm;
     g_telemetry.gLon = s_gLonSm;
 
+    // Idle engine shake on high-value cars (nMonetaryValue from handling.cfg)
+    if (g_engineOn && speedKmh < 3.0f && s_rpmNorm < 0.28f && g_carValue >= 35000) {
+        float valNorm = std::clamp((static_cast<float>(g_carValue) - 35000.0f) / 115000.0f, 0.2f, 1.0f);
+        float tSec = static_cast<float>(GetTickCount() % 100000) * 0.001f;
+        float lope = sinf(tSec * 22.0f) * 0.65f + sinf(tSec * 47.0f) * 0.35f;
+        float* turnX = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 0);
+        float* turnY = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 4);
+        *turnX = std::clamp(*turnX + lope * 0.0012f * valNorm * (dt * 60.0f), -0.35f, 0.35f);
+        *turnY = std::clamp(*turnY + cosf(tSec * 19.0f) * 0.0016f * valNorm * (dt * 60.0f), -0.35f, 0.35f);
+    }
+
+    // Weight transfer & suspension pitch/roll response (scaled by handling suspension stiffness/damping)
+    if (speedKmh > 6.0f && fabsf(vz) < 0.12f) {
+        float suspFlex = std::clamp(1.3f / std::max(0.5f, g_carSuspForce), 0.35f, 1.6f);
+        float dampFactor = std::clamp(g_carSuspDamp * 2.5f, 0.15f, 0.90f);
+        float* turnX = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 0); // pitch
+        float* turnY = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 4); // roll
+        float pitchPush = std::clamp(-s_gLonSm * 0.0022f * suspFlex, -0.006f, 0.006f);
+        float rollPush  = std::clamp( s_gLatSm * 0.0028f * suspFlex, -0.008f, 0.008f);
+        *turnX = std::clamp(*turnX + pitchPush * (dt * 60.0f), -0.30f, 0.30f);
+        *turnY = std::clamp(*turnY + rollPush  * (dt * 60.0f), -0.30f, 0.30f);
+        // Gentle spring-damper settle so body never oscillates wildly
+        float settle = std::clamp(1.0f - 0.015f * dampFactor * (dt * 60.0f), 0.95f, 1.0f);
+        *turnX *= settle;
+        *turnY *= settle;
+    }
+
     // Turbo boost simulation (works on every car)
     static float s_boostNorm = 0.0f;
     float maxBar = std::max(0.2f, g_cfg.turboMaxBar);
     float targetBoost = 0.0f;
     if (g_cfg.turboEnabled && g_engineOn) {
-        if (g_telemetry.throttle > 0.08f && g_telemetry.rpmNorm > g_cfg.turboSpoolRpm && !clutchPressed && g_currentGear != 0) {
+        if (g_telemetry.throttle > 0.08f && g_telemetry.rpmNorm > g_cfg.turboSpoolRpm && g_currentGear != 0 && clutchCoupling > 0.25f) {
             float rpmBand = std::clamp((g_telemetry.rpmNorm - g_cfg.turboSpoolRpm) / std::max(0.1f, 1.0f - g_cfg.turboSpoolRpm), 0.0f, 1.0f);
-            targetBoost = rpmBand * g_telemetry.throttle;
+            targetBoost = rpmBand * g_telemetry.throttle * std::clamp(clutchCoupling * 1.15f, 0.4f, 1.0f);
         }
-        float spoolRate = (targetBoost > s_boostNorm) ? (2.2f * dt) : (5.5f * dt);
+        float spoolRate = (targetBoost > s_boostNorm) ? (4.2f * dt) : (5.5f * dt);
         s_boostNorm += (targetBoost - s_boostNorm) * std::clamp(spoolRate, 0.0f, 1.0f);
         if (gas > 0.0f && g_cfg.turboBoostPower > 0.0f) {
             gas = std::min(1.0f, gas * (1.0f + s_boostNorm * g_cfg.turboBoostPower));
@@ -1206,12 +1391,94 @@ static void UpdateGearboxAndVehicle(void* veh) {
         brkOut = 0.0f;
     }
 
+    // --- Brake Heat, Thermal Fade & Melting ---
+    bool brakesMelting = false;
+    if (g_cfg.brakeHeatEnabled) {
+        const float ambientC = 35.0f;
+        float massScale = std::clamp(g_carMassKg / 1500.0f, 0.6f, 2.4f);
+        // Friction energy scales with braking pressure * speed * mass
+        float heatIn = g_telemetry.brake * (speedKmh / 100.0f) * massScale * 185.0f * g_cfg.brakeHeatRate * dt;
+        // Airflow cooling scales with speed + aero cooling ducts/vents
+        float coolCoeff = (0.045f + (speedKmh / 180.0f) * 0.12f) * g_aeroCoolBonus * g_cfg.brakeCoolRate;
+        float coolOut = (g_brakeTempC - ambientC) * coolCoeff * dt;
+        g_brakeTempC = std::clamp(g_brakeTempC + heatIn - coolOut, ambientC, 900.0f);
+        // Per-wheel rotor heat split (front bias + slight lateral load transfer)
+        float fShare = std::clamp(g_carBrakeBias * 1.45f, 0.65f, 1.25f);
+        float rShare = std::clamp((1.0f - g_carBrakeBias) * 1.45f, 0.45f, 1.15f);
+        float latL   = std::clamp(1.0f + g_telemetry.gLat * 0.25f, 0.75f, 1.30f);
+        float latR   = std::clamp(1.0f - g_telemetry.gLat * 0.25f, 0.75f, 1.30f);
+        float shares[4] = { fShare * latL, fShare * latR, rShare * latL, rShare * latR };
+        float peakT = ambientC;
+        for (int w = 0; w < 4; ++w) {
+            float wCool = (g_wheelTempC[w] - ambientC) * coolCoeff * dt;
+            g_wheelTempC[w] = std::clamp(g_wheelTempC[w] + heatIn * shares[w] - wCool, ambientC, 900.0f);
+            if (g_wheelTempC[w] > peakT) peakT = g_wheelTempC[w];
+        }
+        g_brakeTempC = peakT;
+
+        float fadeStart = std::max(200.0f, g_cfg.brakeFadeTempC);
+        float meltTemp  = std::max(fadeStart + 100.0f, g_cfg.brakeMeltTempC);
+        float biteMult  = 1.0f;
+        if (g_brakeTempC >= meltTemp) {
+            brakesMelting = true;
+            float over = std::clamp((g_brakeTempC - meltTemp) / 200.0f, 0.0f, 1.0f);
+            biteMult = 0.42f - 0.17f * over; // Severely glazed/boiled brakes (42% -> 25%)
+            if (g_telemetry.brake > 0.2f && speedKmh > 25.0f && g_cfg.ffbEnabled) {
+                TriggerRumble(4200, 90);
+            }
+        } else if (g_brakeTempC > fadeStart) {
+            float t = (g_brakeTempC - fadeStart) / (meltTemp - fadeStart);
+            biteMult = 1.0f - 0.58f * t; // Progressive fade (100% -> 42%)
+        }
+        if (g_telemetry.brake > 0.01f) {
+            brkOut *= biteMult;
+        }
+    } else {
+        g_brakeTempC = 35.0f;
+        for (int w = 0; w < 4; ++w) g_wheelTempC[w] = 35.0f;
+    }
+
+    // --- Component-Based Aerodynamics (quadratic v^2 drag, downforce & yaw stability) ---
+    if (g_cfg.aeroEnabled && speedKmh > 30.0f) {
+        float vRatio = speedKmh / 200.0f;
+        float v2 = vRatio * vRatio;
+        // Quadratic aero drag gently resists high-speed travel & coast-down
+        float dragForce = 0.0028f * v2 * g_aeroDragMult * g_cfg.aeroDragScale * (dt * 60.0f);
+        float dragMult = std::clamp(1.0f - dragForce, 0.985f, 1.0f);
+        velPtr[0] *= dragMult;
+        velPtr[1] *= dragMult;
+        // Downforce from installed wings/splitters/diffusers/skirts
+        float totalDF = (g_aeroFrontDF + g_aeroRearDF) * g_cfg.aeroDownforceScale;
+        if (totalDF > 0.01f) {
+            // Only press down gently when mostly level/grounded so jumps never glitch
+            if (fabsf(vz) < 0.12f) {
+                velPtr[2] -= 0.0045f * v2 * totalDF * (dt * 60.0f);
+            }
+            // Rear wing plants the tail in fast corners (damps excessive yaw spin)
+            float rearPlant = g_aeroRearDF * g_cfg.aeroDownforceScale;
+            if (rearPlant > 0.01f && speedKmh > 65.0f) {
+                float* turnZ = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 8);
+                float stab = std::clamp(1.0f - 0.018f * v2 * rearPlant * (dt * 60.0f), 0.92f, 1.0f);
+                *turnZ *= stab;
+            }
+        }
+    }
+
     g_telemetry.engineOn      = g_engineOn;
     g_telemetry.engineStalled = g_engineStalled;
     g_telemetry.gearMaxKmh    = gearMax;
     g_telemetry.appliedGas    = gas;
     g_telemetry.appliedBrake  = brkOut;
     g_telemetry.hitLimiter    = hitLimit;
+    g_telemetry.brakeTempC    = g_brakeTempC;
+    g_telemetry.brakeHeatNorm = std::clamp((g_brakeTempC - 35.0f) / 765.0f, 0.0f, 1.0f);
+    for (int w = 0; w < 4; ++w) {
+        g_telemetry.wheelTempNorm[w] = std::clamp((g_wheelTempC[w] - 35.0f) / 765.0f, 0.0f, 1.0f);
+    }
+    g_telemetry.brakesMelting = brakesMelting;
+    g_telemetry.aeroDownforce = (g_aeroFrontDF + g_aeroRearDF) * g_cfg.aeroDownforceScale;
+    g_telemetry.aeroDrag      = g_aeroDragMult * g_cfg.aeroDragScale;
+    g_telemetry.aeroParts     = g_aeroPartCount;
 
     if (g_cfg.directVehicleWrite) {
         float steerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad;
@@ -1642,6 +1909,11 @@ static void RenderHUD(IDirect3DDevice9* dev) {
                   1.8f * s, 0xFF33B8FF);
     DrawFilledCircle(dev, scx, scy, 5.0f * s, 12, 0xFF222936);
     DrawFilledCircle(dev, scx, scy, 2.8f * s, 10, 0xFF33B8FF);
+    if (g_cfg.aeroEnabled && g_telemetry.aeroDownforce > 0.05f) {
+        char dfBuf[24];
+        sprintf_s(dfBuf, "DF %.2f", g_telemetry.aeroDownforce);
+        DrawSmoothText(dev, scx - 20.0f * s, scy + rSpd - 16.0f * s, 0.30f * s, 0xFF7CD4FF, dfBuf);
+    }
 
     // --- 3. Round Boost Gauge + G-Force Pool-Ball (left of RPM dial) ---
     if (g_cfg.turboEnabled) {
@@ -1664,7 +1936,7 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     {
         const float gR  = 31.0f * s;
         const float gcx = rcx - rRpm - gR - 14.0f * s;
-        const float gcy = rcy - 44.0f * s;
+        const float gcy = rcy - 54.0f * s;
         if (g_poolBallTex) {
             DrawTexturedQuad(dev, g_poolBallTex, gcx - gR, gcy - gR, gR * 2.0f, gR * 2.0f, 0xFFFFFFFF);
         } else {
@@ -1703,14 +1975,25 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     drawBar(lx +  8.0f * s, g_telemetry.clutch,   0xFF3DA5FF, "C");
     drawBar(lx + 24.0f * s, g_telemetry.brake,    0xFFFF4545, "B");
     drawBar(lx + 40.0f * s, g_telemetry.throttle, 0xFF3BE374, "T");
+    // Slim brake rotor temperature bar right above the pedal panel
+    if (g_cfg.brakeHeatEnabled && g_telemetry.brakeHeatNorm > 0.05f) {
+        float ht = std::clamp(g_telemetry.brakeHeatNorm, 0.0f, 1.0f);
+        DWORD hCol = g_telemetry.brakesMelting ? (((GetTickCount() / 160) & 1) ? 0xFFFF1A1A : 0xFFFF8800)
+                   : (ht > 0.55f ? 0xFFFF7A18 : (ht > 0.30f ? 0xFFFFC833 : 0xFF55B8FF));
+        DrawRect(dev, lx, ly - 8.0f * s, 58.0f * s, 5.0f * s, 0xCC0D1017);
+        DrawRect(dev, lx, ly - 8.0f * s, 58.0f * s * ht, 5.0f * s, hCol);
+        if (g_telemetry.brakesMelting) {
+            DrawSmoothText(dev, lx + 2.0f * s, ly - 22.0f * s, 0.34f * s, 0xFFFF2B2B, "MELT!");
+        }
+    }
 
     // Circular arcade MT H-shifter gate (blank unavailable 4th/5th/6th legs dynamically!)
     const int mg = std::clamp(g_telemetry.maxGears, 1, 6);
     const float gRad = 46.0f * s;
     const float gcx  = lx + 64.0f * s + gRad + 4.0f * s;
     const float gcy  = ly + 46.0f * s;
-    DrawFilledCircle(dev, gcx, gcy, gRad, 40, 0xCC1E3078);
-    DrawArcRing(dev, gcx, gcy, gRad - 2.2f * s, gRad, 0.0f, 360.0f, 40, 0xCC90B4FF);
+    DrawFilledCircle(dev, gcx, gcy, gRad, 40, 0x992A2D34);
+    DrawArcRing(dev, gcx, gcy, gRad - 2.2f * s, gRad, 0.0f, 360.0f, 40, 0xAA8E949E);
 
     const float colX[3] = { gcx - 18.0f * s, gcx, gcx + 18.0f * s };
     const float topY    = gcy - 18.0f * s;
@@ -1732,13 +2015,13 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     if (mg >= 6) DrawThickLine(dev, colX[2], gcy,  colX[2], botY, railW, railCol);
 
     // Center MT badge
-    DrawFilledCircle(dev, gcx, gcy, 9.0f * s, 20, 0xCC2C49A8);
-    DrawSmoothText(dev, gcx - 7.5f * s, gcy - 6.0f * s, 0.34f * s, 0xFFE6EEFF, "MT");
+    DrawFilledCircle(dev, gcx, gcy, 9.0f * s, 20, 0xBB3A3E47);
+    DrawSmoothText(dev, gcx - 7.5f * s, gcy - 6.0f * s, 0.34f * s, 0xFFE0E3E8, "MT");
 
     // Gear number labels (blank completely if car doesn't have that gear!)
     auto drawGearLbl = [&](float sx, float sy, int gNum, const char* txt) {
         bool active = (g_telemetry.gear == gNum);
-        DWORD col = active ? 0xFFFF7A90 : 0xFFFFFFFF;
+        DWORD col = active ? 0xFFFFFFFF : 0xFFD0D4DC;
         DrawSmoothText(dev, sx - 5.0f * s, sy - 8.0f * s, 0.46f * s, col, txt);
     };
     if (mg >= 1) drawGearLbl(colX[0], topY - 12.0f * s, 1, "1");
@@ -1758,12 +2041,44 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     else if (g_telemetry.gear == 6)  { knobX = colX[2]; knobY = botY; }
     else if (g_telemetry.gear == -1) { knobX = colX[2]; knobY = botY; }
     if (g_telemetry.gear != 0) {
-        DWORD glowCol = (g_telemetry.gear == -1) ? 0x99FF3838 : 0x88FF7A90;
+        DWORD glowCol = (g_telemetry.gear == -1) ? 0x99FF3838 : 0x88B8BEC8;
         DrawFilledCircle(dev, knobX, knobY, 10.5f * s, 20, glowCol);
-        DrawFilledCircle(dev, knobX, knobY, 7.2f * s,  18, 0xFFFFFFFF);
+        DrawFilledCircle(dev, knobX, knobY, 7.2f * s,  18, 0xFFE6E9EE);
         if (g_telemetry.gear == -1) {
             DrawSmoothText(dev, knobX - 4.5f * s, knobY - 6.0f * s, 0.36f * s, 0xFFFF2B2B, "R");
         }
+    }
+
+    // Compact 4-wheel brake heat diagram (FL, FR, RL, RR) right of the H-shifter gate
+    if (g_cfg.brakeHeatEnabled) {
+        const float wx = gcx + gRad + 14.0f * s;
+        const float wy = ly + 10.0f * s;
+        const float panelW = 54.0f * s;
+        const float panelH = 74.0f * s;
+        DrawRect(dev, wx, wy, panelW, panelH, 0x9912151C);
+        // Subtle axle lines
+        DrawThickLine(dev, wx + 13.0f * s, wy + 20.0f * s, wx + 41.0f * s, wy + 20.0f * s, 1.8f * s, 0x668E949E);
+        DrawThickLine(dev, wx + 13.0f * s, wy + 54.0f * s, wx + 41.0f * s, wy + 54.0f * s, 1.8f * s, 0x668E949E);
+        DrawThickLine(dev, wx + 27.0f * s, wy + 20.0f * s, wx + 27.0f * s, wy + 54.0f * s, 1.5f * s, 0x448E949E);
+
+        auto heatColor = [&](float ht) -> DWORD {
+            if (ht >= 0.85f) return ((GetTickCount() / 160) & 1) ? 0xFFFF1A1A : 0xFFFF8800;
+            if (ht >= 0.55f) return 0xFFFF6618;
+            if (ht >= 0.30f) return 0xFFFFC833;
+            return 0xFF6B778C;
+        };
+
+        const float steerVis = std::clamp(g_telemetry.steer, -1.0f, 1.0f) * 0.42f;
+        auto drawWheel = [&](float cx, float cy, float ang, float ht) {
+            float hw = 5.5f * s, hh = 11.5f * s;
+            float ca = cosf(ang), sa = sinf(ang);
+            float dx = -sa * hh, dy = ca * hh;
+            DrawThickLine(dev, cx - dx, cy - dy, cx + dx, cy + dy, hw * 2.0f, heatColor(ht));
+        };
+        drawWheel(wx + 13.0f * s, wy + 20.0f * s, steerVis, g_telemetry.wheelTempNorm[0]); // FL
+        drawWheel(wx + 41.0f * s, wy + 20.0f * s, steerVis, g_telemetry.wheelTempNorm[1]); // FR
+        drawWheel(wx + 13.0f * s, wy + 54.0f * s, 0.0f,     g_telemetry.wheelTempNorm[2]); // RL
+        drawWheel(wx + 41.0f * s, wy + 54.0f * s, 0.0f,     g_telemetry.wheelTempNorm[3]); // RR
     }
 
     sb->Apply();

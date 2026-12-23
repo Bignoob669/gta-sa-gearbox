@@ -1,15 +1,20 @@
 // ============================================================================
-// LogiWheelSA - GTA SA 1.0 US Steering Wheel ASI Mod (Logitech G27)
+// LogiWheelSA - GTA SA 1.0 US Steering Wheel ASI Mod (Logitech G27 / DirectInput)
 // ============================================================================
 // Build: GitHub Actions (Bignoob669/gta-sa-gearbox), Release Win32
-// Features in this build:
-//   - Cars-only filter (CVehicle::m_nVehicleSubClass 0x594: Automobile & Monster Truck)
-//   - Built-in Vice City camera lock (CCamera::Restore 0x50B930, F9 toggle)
-//   - Engine ignition (G27 Profiler Button 4 -> rgbButtons[3]) & realistic stalling
-//   - Drivetrain-aware clutch kick (RWD / AWD / FWD from handling.cfg driveType)
-//   - Handling-driven gear counts & gear speed caps (m_pHandlingData 0x384)
-//   - Dynamic FFB (impact jolt + rumble + speed-scaled self-aligning pull)
-//   - Initial D Arcade-style smooth D3D9 HUD (circular RPM, KM/H, C/B/T bars, H-gate)
+// Features:
+//   - Cars-only filter (CVehicle::m_nVehicleSubClass 0x594: Auto & Monster Truck)
+//   - Hard Vice City camera lock (blocks LX/LY/RX/RY in cars; Q/E drive-by exception)
+//   - Engine ignition (G27 Button 4 -> rgbButtons[3], or optional 'G' VK=71) & stalling
+//   - Real RPM simulation (wheel-coupled in gear, flywheel inertia free-rev, slip zone,
+//     RPM torque curve, rev-limiter fuel-cut bounce, engine braking; clutch-kick removed)
+//   - Handling-driven gear counts, gear speeds, drivetrain type & mass (0x384)
+//   - Split HUD:
+//       * Bottom-right: Big analog RPM needle dial + smaller analog KM/H needle dial
+//                       + round Boost gauge + Pool-ball G-force meter (optional gforce.bmp)
+//       * Bottom-left (next to minimap): Original H-shifter gate + C/B/T vertical bars
+//   - Handbrake on Spacebar only (Handbrake=NONE on wheel)
+//   - Mass-scaled bump momentum loss + G27-safe mild Surface/Terrain FFB rattle
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -36,7 +41,7 @@
 #pragma comment(lib, "gdi32.lib")
 
 // ============================================================================
-// GTA SA 1.0 US Verified Addresses & Offsets
+// GTA SA 1.0 US Verified Addresses & Offsets (plugin-sdk / gta-reversed)
 // ============================================================================
 namespace GTASA {
     static constexpr uintptr_t ADDR_EXE_CHECK_1       = 0x401000;
@@ -55,10 +60,10 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_EXIT_VEH          = 0x5400D0; // __thiscall bool(void*)
     static constexpr uintptr_t ADDR_EXIT_VEH_JUSTDOWN = 0x540120; // __thiscall bool(void*)
 
-    // Camera (plugin-sdk verified for 1.0 US)
+    // Camera (plugin-sdk / gta-reversed verified for 1.0 US)
     static constexpr uintptr_t ADDR_THE_CAMERA        = 0xB6F028; // CCamera TheCamera
     static constexpr uintptr_t ADDR_CAM_RESTORE       = 0x50B930; // CCamera::Restore() __thiscall
-    static constexpr uintptr_t ADDR_CAM_RESTORE_JUMP  = 0x50BAB0; // CCamera::RestoreWithJumpCut() __thiscall
+    static constexpr uintptr_t ADDR_CAM_PROCESS       = 0x52B730; // CCamera::Process() __thiscall
 
     static constexpr uintptr_t ADDR_HWND_PS           = 0xC17054;
     static constexpr uintptr_t ADDR_D3D_HWND          = 0xC97C1C; // DirectX HWND copy
@@ -68,21 +73,19 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_MENU_ACTIVE       = 0xBA67A4;
 
     // CVehicle / CPhysical offsets (plugin-sdk verified for 1.0 US)
-    static constexpr uintptr_t VEH_MATRIX_PTR         = 0x14;     // CMatrixLink* (right=+0x00, forward=+0x10, pos=+0x30)
+    static constexpr uintptr_t VEH_MATRIX_PTR         = 0x14;     // CMatrixLink* (right=+0x00, fwd=+0x10, pos=+0x30)
     static constexpr uintptr_t VEH_MOVE_SPEED         = 0x44;     // CVector (float x, y, z)
-    static constexpr uintptr_t VEH_TURN_SPEED         = 0x50;     // CVector (float x, y, z) angular velocity
     static constexpr uintptr_t VEH_STEER_ANGLE        = 0x494;    // float (radians; + = left, - = right)
     static constexpr uintptr_t VEH_GAS_PEDAL          = 0x49C;    // float (-1.0 reverse .. +1.0 forward)
     static constexpr uintptr_t VEH_BRAKE_PEDAL        = 0x4A0;    // float (0.0 .. 1.0)
-    static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;    // tHandlingData* (plugin-sdk verified)
+    static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;    // tHandlingData*
     static constexpr uintptr_t VEH_SUBCLASS           = 0x594;    // uint32_t m_nVehicleSubClass (0=Auto, 1=MonsterTruck)
+    static constexpr uintptr_t HANDLING_MASS          = 0x04;     // float m_fMass inside tHandlingData
     static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData
     static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x48;     // char 'F', 'R', '4'
     static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x49;     // char 'P', 'D', 'E'
     static constexpr uintptr_t TRANS_NUM_GEARS        = 0x4A;     // uint8_t (1..6)
-    static constexpr uintptr_t TRANS_MAX_GEAR_VEL     = 0x58;     // float (0x30+0x58=0x88)
 
-    // eVehicleType subclass values
     static constexpr uint32_t VEHICLE_AUTOMOBILE      = 0;
     static constexpr uint32_t VEHICLE_MTRUCK          = 1;
 
@@ -133,6 +136,10 @@ namespace GTASA {
                (*reinterpret_cast<uint8_t*>(ADDR_USER_PAUSED) != 0) ||
                (*reinterpret_cast<uint8_t*>(ADDR_MENU_ACTIVE) != 0);
     }
+    static inline bool IsDriveByLookHeld() {
+        return ((GetAsyncKeyState('Q') & 0x8000) != 0) ||
+               ((GetAsyncKeyState('E') & 0x8000) != 0);
+    }
 }
 
 // ============================================================================
@@ -140,27 +147,28 @@ namespace GTASA {
 // ============================================================================
 struct WheelTelemetry {
     bool  deviceReady;
-    bool  inVehicle;    // True ONLY when inside a supported car (not heli/bike/boat/plane/train)
+    bool  inVehicle;    // True ONLY inside a supported car
     bool  engineOn;
     bool  engineStalled;
     bool  camLockActive;
     char  driveType;    // 'R', '4', 'F'
+    float carMassKg;
     float steer;        // -1.0 (left) .. +1.0 (right)
     float throttle;     //  0.0 ..  1.0 (raw pedal)
-    float appliedGas;   // -1.0 ..  1.0 (after gearbox / speed cap / ignition)
+    float appliedGas;   // -1.0 ..  1.0 (after gearbox / RPM curve / ignition)
     float brake;        //  0.0 ..  1.0 (raw pedal)
-    float appliedBrake; //  0.0 ..  1.0 (softened + anti-reverse at stop)
+    float appliedBrake; //  0.0 ..  1.0 (softened + engine brake + anti-reverse)
     float clutch;       //  0.0 ..  1.0
     int   gear;         // -1 = R, 0 = N, 1..6 = forward gears
     int   maxGears;     // 1..6 from vehicle handling data
     float speedKmh;
     float gearMaxKmh;
-    float rpmNorm;      // 0.0 .. 1.0 arcade tachometer
+    float rpmNorm;      // 0.0 .. 1.0 real simulated RPM
+    float rpmValue;     // 0 .. 8000 RPM
     bool  hitLimiter;
     bool  ffbTestActive;
-    bool  clutchKickActive;
-    float gLat;         // Lateral G (-1.5 .. +1.5, + = right)
-    float gLon;         // Longitudinal G (-1.5 .. +1.5, + = accel)
+    float gLat;         // Lateral G
+    float gLon;         // Longitudinal G
     float boostBar;     // Live turbo pressure (-0.4 vac .. +MaxBoostBar)
     float boostNorm;    // 0.0 .. 1.0 gauge sweep
 };
@@ -206,7 +214,8 @@ struct Config {
     float       clutchDeadzone        = 0.05f;
     float       clutchBitePoint       = 0.35f;
 
-    int btnHandbrake                  = 0;
+    // Handbrake on Spacebar only by default (-1 = NONE on wheel)
+    int btnHandbrake                  = -1;
     int btnHorn                       = -1;
     int btnFireNitro                  = 2;
     int btnEnterExit                  = -1;
@@ -230,25 +239,25 @@ struct Config {
     float gearMaxKmh[7]               = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
     float reverseMaxKmh               = 35.0f;
 
-    // Engine ignition & stalling
+    // Engine ignition, stalling & real RPM simulation
     bool  requireIgnition             = true;
     int   btnIgnition                 = 3;    // Button 4 in Logitech G27 Profiler (0-based = 3)
     int   ignitionKeyVK               = 0;    // Optional keyboard VK (71 = 'G')
     bool  requireNeutralOrClutchStart = true;
     bool  enableStalling              = true;
     float stallSpeedKmh               = 4.0f;
-
-    // Clutch kick
-    bool  clutchKickEnabled           = true;
-    float clutchKickStrength          = 1.0f;
-    float clutchKickYawStrength       = 0.035f;
+    float idleRpm                     = 880.0f;
+    float redlineRpm                  = 8000.0f;
+    float engineBraking               = 0.14f;
+    float pedImpactDrag               = 1.0f; // Mass-scaled bump drag multiplier
 
     // Turbo Boost Gauge
     bool  turboEnabled                = true;
     float turboMaxBar                 = 1.2f;
     float turboSpoolRpm               = 0.36f;
-    float turboBoostPower             = 0.20f; // Extra throttle multiplier at full boost (0 = visual only)
+    float turboBoostPower             = 0.20f;
 
+    // Force Feedback
     bool  ffbEnabled                  = true;
     bool  exclusiveMode               = true;
     int   ffbStrength                 = 100;
@@ -256,11 +265,18 @@ struct Config {
     int   ffbCenteringSpeedGain       = 45;
     int   ffbDamper                   = 15;
     int   ffbOnFootCentering          = 20;
+    int   ffbSurface                  = 28;   // Mild G27-safe terrain/bump rattle (0..60 capped)
 
+    // HUD layout (split: dials bottom-right, minimap shifter+bars bottom-left)
     bool  hudEnabled                  = true;
     int   hudOffsetRight              = 24;
     int   hudOffsetBottom             = 24;
     float hudScale                    = 1.0f;
+    float hudRpmRadius                = 84.0f;
+    float hudSpeedoRadius             = 56.0f;
+    float hudSpeedoMaxKmh             = 240.0f;
+    int   hudLeftOffsetX              = 220;  // Right of GTA SA minimap
+    int   hudLeftOffsetBottom         = 24;
 
     int ffbTestHotkeyVK               = VK_F10;
 };
@@ -270,6 +286,7 @@ static Config g_cfg;
 // ============================================================================
 // Logging
 // ============================================================================
+static std::string g_baseDir;
 static std::string g_logPath;
 static std::string g_iniPath;
 static CRITICAL_SECTION g_logCs;
@@ -352,7 +369,7 @@ static void LoadConfig() {
     g_cfg.clutchDeadzone        = ReadIniFloat("Clutch", "Deadzone", 0.05f);
     g_cfg.clutchBitePoint       = ReadIniFloat("Clutch", "BitePoint", 0.35f);
 
-    g_cfg.btnHandbrake          = ParseButtonToken(ReadIniStr("Buttons", "Handbrake", "0"), 0);
+    g_cfg.btnHandbrake          = ParseButtonToken(ReadIniStr("Buttons", "Handbrake", "NONE"), -1);
     g_cfg.btnHorn               = ParseButtonToken(ReadIniStr("Buttons", "Horn", "NONE"), -1);
     g_cfg.btnFireNitro          = ParseButtonToken(ReadIniStr("Buttons", "FireNitro", "2"), 2);
     g_cfg.btnEnterExit          = ParseButtonToken(ReadIniStr("Buttons", "EnterExit", "NONE"), -1);
@@ -387,10 +404,10 @@ static void LoadConfig() {
     g_cfg.requireNeutralOrClutchStart = ReadIniBool("Engine", "RequireNeutralOrClutchToStart", true);
     g_cfg.enableStalling              = ReadIniBool("Engine", "EnableStalling", true);
     g_cfg.stallSpeedKmh               = ReadIniFloat("Engine", "StallSpeedKmh", 4.0f);
-
-    g_cfg.clutchKickEnabled     = ReadIniBool("ClutchKick", "Enabled", true);
-    g_cfg.clutchKickStrength    = ReadIniFloat("ClutchKick", "Strength", 1.0f);
-    g_cfg.clutchKickYawStrength = ReadIniFloat("ClutchKick", "YawStrength", 0.035f);
+    g_cfg.idleRpm                     = ReadIniFloat("Engine", "IdleRpm", 880.0f);
+    g_cfg.redlineRpm                  = ReadIniFloat("Engine", "RedlineRpm", 8000.0f);
+    g_cfg.engineBraking               = ReadIniFloat("Engine", "EngineBraking", 0.14f);
+    g_cfg.pedImpactDrag               = ReadIniFloat("Engine", "PedImpactDrag", 1.0f);
 
     g_cfg.turboEnabled          = ReadIniBool("Turbo", "Enabled", true);
     g_cfg.turboMaxBar           = ReadIniFloat("Turbo", "MaxBoostBar", 1.2f);
@@ -404,11 +421,17 @@ static void LoadConfig() {
     g_cfg.ffbCenteringSpeedGain = ReadIniInt("ForceFeedback", "CenteringSpeedGain", 45);
     g_cfg.ffbDamper             = ReadIniInt("ForceFeedback", "Damper", 15);
     g_cfg.ffbOnFootCentering    = ReadIniInt("ForceFeedback", "OnFootCentering", 20);
+    g_cfg.ffbSurface            = ReadIniInt("ForceFeedback", "SurfaceFFB", 28);
 
     g_cfg.hudEnabled            = ReadIniBool("HUD", "Enabled", true);
     g_cfg.hudOffsetRight        = ReadIniInt("HUD", "OffsetRight", 24);
     g_cfg.hudOffsetBottom       = ReadIniInt("HUD", "OffsetBottom", 24);
     g_cfg.hudScale              = ReadIniFloat("HUD", "Scale", 1.0f);
+    g_cfg.hudRpmRadius          = ReadIniFloat("HUD", "RpmRadius", 84.0f);
+    g_cfg.hudSpeedoRadius       = ReadIniFloat("HUD", "SpeedoRadius", 56.0f);
+    g_cfg.hudSpeedoMaxKmh       = ReadIniFloat("HUD", "SpeedoMaxKmh", 240.0f);
+    g_cfg.hudLeftOffsetX        = ReadIniInt("HUD", "LeftOffsetX", 220);
+    g_cfg.hudLeftOffsetBottom   = ReadIniInt("HUD", "LeftOffsetBottom", 24);
 
     g_cfg.ffbTestHotkeyVK       = ReadIniInt("Debug", "FFBTestHotkeyVK", VK_F10);
 
@@ -548,7 +571,6 @@ static bool InitDirectInput() {
 
     HWND hwnd = GTASA::GetGameHwnd();
     if (!hwnd) {
-        LogMsg("Game HWND not ready yet; retrying DirectInput init later.");
         g_wheel->Release();
         g_wheel = nullptr;
         return false;
@@ -613,7 +635,7 @@ static bool IsButtonJustPressed(int idx) {
 }
 
 // ============================================================================
-// FFB Update & Stepped Debug Test
+// FFB Update (Dynamic Impact + Cornering Pull + Safe Mild Surface Rattle)
 // ============================================================================
 static void SetConstantForce(LONG mag) {
     if (!g_fxConstant) return;
@@ -693,6 +715,7 @@ static void UpdateFFB(bool inCar, float speedKmh) {
 
     float constForce = 0.0f;
     float strengthScale = std::clamp(static_cast<float>(g_cfg.ffbStrength) / 100.0f, 0.0f, 2.0f);
+    float surfCap = std::clamp(static_cast<float>(g_cfg.ffbSurface) / 100.0f, 0.0f, 0.60f);
 
     if (inCar) {
         void* veh = GTASA::FindPlayerVehicle();
@@ -710,6 +733,7 @@ static void UpdateFFB(bool inCar, float speedKmh) {
                 float dvMag = sqrtf(dvx * dvx + dvy * dvy + dvz * dvz) * 180.0f;
                 float dSpeed = s_prevSpeedKmh - speedKmh;
 
+                // Heavy impact / wall / lamp-smash jolt
                 if (dvMag > 8.0f || dSpeed > 7.0f) {
                     float impact = std::min(1.0f, std::max(dvMag, dSpeed) / 35.0f);
                     float sign = (dvx * vy - dvy * vx >= 0.0f) ? 1.0f : -1.0f;
@@ -718,6 +742,21 @@ static void UpdateFFB(bool inCar, float speedKmh) {
                     if (now - s_lastRumbleMs > 120) {
                         TriggerRumble(static_cast<DWORD>(std::clamp(impact * 8000.0f * strengthScale, 1500.0f, 9500.0f)),
                                       static_cast<DWORD>(100 + impact * 220.0f));
+                        s_lastRumbleMs = now;
+                    }
+                }
+                // Lighter bump (pedestrian hit / curb / dirt hop) -> mild thud
+                else if (dSpeed > 2.2f && speedKmh > 6.0f && now - s_lastRumbleMs > 140) {
+                    float thud = std::clamp(dSpeed / 8.0f, 0.25f, 0.85f);
+                    TriggerRumble(static_cast<DWORD>(thud * 4200.0f * strengthScale), 110);
+                    s_lastRumbleMs = now;
+                }
+                // G27-safe mild surface/terrain rattle driven by vertical suspension chatter
+                else if (surfCap > 0.01f && speedKmh > 4.0f) {
+                    float bumpZ = fabsf(dvz) * 180.0f;
+                    if (bumpZ > 0.65f && now - s_lastRumbleMs > 90) {
+                        float tex = std::clamp(bumpZ / 5.5f, 0.15f, 1.0f) * surfCap;
+                        TriggerRumble(static_cast<DWORD>(std::clamp(tex * 4500.0f * strengthScale, 400.0f, 3200.0f)), 70);
                         s_lastRumbleMs = now;
                     }
                 }
@@ -748,27 +787,36 @@ static void UpdateFFB(bool inCar, float speedKmh) {
 }
 
 // ============================================================================
-// Safe Manual Gearbox, Ignition/Stalling & Drivetrain-Aware Clutch Kick
+// Safe Manual Gearbox, Ignition/Stalling & Real RPM Simulation
 // (NO unsafe writes to m_nCurrentGear 0x4B4!)
 // ============================================================================
 static int   g_currentGear    = 0;
 static int   g_carMaxGears    = 6;
 static char  g_carDriveType   = 'R';
+static float g_carMassKg      = 1500.0f;
 static void* g_lastVehPtr     = nullptr;
 static void* g_lastAnyVehPtr  = nullptr;
 static bool  g_engineOn       = false;
 static bool  g_engineStalled  = false;
 static float g_carGearCaps[7] = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
 
-// Higher gears accelerate slower (real-world torque multiplication curve)
 static const float kGearTorque[7] = { 0.0f, 1.00f, 0.72f, 0.48f, 0.30f, 0.20f, 0.14f };
 static constexpr float kReverseTorque = 0.75f;
+
+// Realistic engine torque curve peaking across the midrange powerband
+static float EngineTorqueCurve(float rpmNorm) {
+    if (rpmNorm < 0.12f) return 0.45f;
+    if (rpmNorm < 0.58f) return 0.55f + (rpmNorm - 0.12f) / 0.46f * 0.45f; // builds to 1.00
+    if (rpmNorm < 0.82f) return 1.00f;                                      // peak powerband
+    return std::max(0.60f, 1.00f - (rpmNorm - 0.82f) / 0.18f * 0.35f);     // tapers near redline
+}
 
 static void RefreshVehicleHandling(void* veh) {
     if (!veh) {
         g_lastVehPtr = nullptr;
         g_carMaxGears = 6;
         g_carDriveType = 'R';
+        g_carMassKg = 1500.0f;
         g_engineOn = !g_cfg.requireIgnition;
         g_engineStalled = false;
         return;
@@ -776,18 +824,19 @@ static void RefreshVehicleHandling(void* veh) {
     if (veh == g_lastVehPtr) return;
     g_lastVehPtr = veh;
 
-    // Entering a new car: reset engine ignition state & stall flag
     g_engineOn = !g_cfg.requireIgnition;
     g_engineStalled = false;
-
-    // Reset defaults from INI
     g_carMaxGears = 6;
     g_carDriveType = 'R';
+    g_carMassKg = 1500.0f;
     for (int i = 1; i <= 6; ++i) g_carGearCaps[i] = g_cfg.gearMaxKmh[i];
 
     uintptr_t v = reinterpret_cast<uintptr_t>(veh);
     uintptr_t handling = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_HANDLING_PTR);
     if (!handling || handling < 0x10000) return;
+
+    float mass = *reinterpret_cast<float*>(handling + GTASA::HANDLING_MASS);
+    if (mass >= 300.0f && mass <= 60000.0f) g_carMassKg = mass;
 
     uintptr_t trans = handling + GTASA::HANDLING_TRANS_BASE;
     char driveType  = *reinterpret_cast<char*>(trans + GTASA::TRANS_DRIVE_TYPE);
@@ -808,8 +857,8 @@ static void RefreshVehicleHandling(void* veh) {
             float gearKmh = gearMaxRaw * 180.0f;
             if (gearKmh >= 18.0f && gearKmh <= 320.0f) g_carGearCaps[g] = gearKmh;
         }
-        LogMsg("Handling loaded: drive=%c eng=%c gears=%d | R=%.0f 1=%.0f 2=%.0f 3=%.0f 4=%.0f 5=%.0f 6=%.0f",
-               driveType, engineType, g_carMaxGears,
+        LogMsg("Handling loaded: mass=%.0fkg drive=%c eng=%c gears=%d | R=%.0f 1=%.0f 2=%.0f 3=%.0f 4=%.0f 5=%.0f 6=%.0f",
+               g_carMassKg, driveType, engineType, g_carMaxGears,
                g_carGearCaps[0], g_carGearCaps[1], g_carGearCaps[2], g_carGearCaps[3],
                g_carGearCaps[4], g_carGearCaps[5], g_carGearCaps[6]);
     } else {
@@ -827,18 +876,17 @@ static void UpdateGearboxAndVehicle(void* veh) {
     s_lastTick = now;
 
     RefreshVehicleHandling(veh);
-    g_telemetry.maxGears = g_carMaxGears;
+    g_telemetry.maxGears  = g_carMaxGears;
     g_telemetry.driveType = g_carDriveType;
+    g_telemetry.carMassKg = g_carMassKg;
 
-    // Only run manual gearbox/ignition/stall/clutch-kick when inside a supported car
     if (!veh || !g_telemetry.inVehicle) {
         g_telemetry.appliedGas = 0.0f;
         g_telemetry.appliedBrake = 0.0f;
-        g_telemetry.clutchKickActive = false;
         return;
     }
 
-    // Read current shifter gear
+    // Read H-shifter gear
     if (g_cfg.gearboxEnabled) {
         int desiredGear = 0;
         if      (IsButtonDown(g_cfg.btnGear1))       desiredGear = 1;
@@ -866,17 +914,32 @@ static void UpdateGearboxAndVehicle(void* veh) {
     }
     g_telemetry.gear = g_currentGear;
 
-    // Speed from CPhysical::m_vecMoveSpeed
     uintptr_t v = reinterpret_cast<uintptr_t>(veh);
-    float vx = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 0);
-    float vy = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 4);
-    float vz = *reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED + 8);
+    float* velPtr = reinterpret_cast<float*>(v + GTASA::VEH_MOVE_SPEED);
+    float vx = velPtr[0], vy = velPtr[1], vz = velPtr[2];
     float speedKmh = sqrtf(vx * vx + vy * vy + vz * vz) * 180.0f;
+
+    // Mass-scaled momentum drop on sharp bumps (prevents feeling like hitting paper)
+    static float s_prevSpdDropCheck = 0.0f;
+    static bool  s_hasPrevSpdCheck  = false;
+    if (s_hasPrevSpdCheck && g_cfg.pedImpactDrag > 0.01f && speedKmh > 12.0f) {
+        float dSpd = s_prevSpdDropCheck - speedKmh;
+        if (dSpd > 2.2f && dSpd < 18.0f) {
+            float massFactor = std::clamp(1500.0f / g_carMassKg, 0.35f, 1.8f);
+            float damp = std::clamp(1.0f - 0.035f * massFactor * g_cfg.pedImpactDrag, 0.85f, 0.995f);
+            velPtr[0] *= damp;
+            velPtr[1] *= damp;
+            vx = velPtr[0]; vy = velPtr[1];
+            speedKmh = sqrtf(vx * vx + vy * vy + vz * vz) * 180.0f;
+        }
+    }
+    s_prevSpdDropCheck = speedKmh;
+    s_hasPrevSpdCheck = true;
     g_telemetry.speedKmh = speedKmh;
 
     bool clutchPressed = g_cfg.clutchEnabled && (g_telemetry.clutch > g_cfg.clutchBitePoint);
 
-    // Engine ignition button (G27 Profiler Button 4 = DirectInput rgbButtons[3])
+    // Engine ignition (G27 Profiler Button 4 = 3, or optional keyboard VK)
     static bool s_prevIgnKey = false;
     bool ignKeyPressed = false;
     if (g_cfg.ignitionKeyVK > 0) {
@@ -884,65 +947,93 @@ static void UpdateGearboxAndVehicle(void* veh) {
         ignKeyPressed = down && !s_prevIgnKey;
         s_prevIgnKey = down;
     }
-    bool ignTriggered = (g_cfg.btnIgnition >= 0 && IsButtonJustPressed(g_cfg.btnIgnition)) || ignKeyPressed;
-    if (ignTriggered) {
+    if ((g_cfg.btnIgnition >= 0 && IsButtonJustPressed(g_cfg.btnIgnition)) || ignKeyPressed) {
         if (!g_engineOn) {
             bool canStart = !g_cfg.requireNeutralOrClutchStart || (g_currentGear == 0) || clutchPressed;
             if (canStart) {
                 g_engineOn = true;
                 g_engineStalled = false;
                 if (g_cfg.ffbEnabled) TriggerRumble(3500, 180);
-                LogMsg("Engine STARTED (btn=%d gear=%d clu=%.2f)", g_cfg.btnIgnition, g_currentGear, g_telemetry.clutch);
+                LogMsg("Engine STARTED (gear=%d clu=%.2f)", g_currentGear, g_telemetry.clutch);
             } else {
                 LogMsg("Ignition blocked: shift to Neutral or press clutch.");
             }
         } else {
             g_engineOn = false;
             g_engineStalled = false;
-            LogMsg("Engine STOPPED (btn=%d)", g_cfg.btnIgnition);
+            LogMsg("Engine STOPPED.");
         }
     }
 
-    // Engine RPM & stalling logic
-    static float s_rpmNorm = 0.08f;
-    static float s_stallAccum = 0.0f;
-
+    // Current gear speed cap
     float gearMax = 0.0f;
-    float gas = g_telemetry.throttle;
-    bool hitLimit = false;
-
-    if (g_cfg.gearboxEnabled) {
-        if (g_currentGear == 0) {
-            gearMax = 0.0f;
-            if (g_cfg.neutralBlocksThrottle) gas = 0.0f;
-        } else if (g_currentGear == -1) {
-            gearMax = (g_carGearCaps[0] > 5.0f) ? g_carGearCaps[0] : g_cfg.reverseMaxKmh;
-            if (speedKmh >= gearMax) {
-                gas = 0.0f;
-                hitLimit = true;
-            } else {
-                gas = -g_telemetry.throttle * kReverseTorque;
-            }
-        } else if (g_currentGear >= 1 && g_currentGear <= 6) {
-            gearMax = g_carGearCaps[g_currentGear];
-            if (speedKmh >= gearMax) {
-                gas = 0.0f;
-                hitLimit = true;
-            } else {
-                float tq = kGearTorque[g_currentGear];
-                if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) {
-                    tq *= 0.45f;
-                }
-                gas = g_telemetry.throttle * tq;
-            }
-        }
+    if (g_currentGear == -1) {
+        gearMax = (g_carGearCaps[0] > 5.0f) ? g_carGearCaps[0] : g_cfg.reverseMaxKmh;
+    } else if (g_currentGear >= 1 && g_currentGear <= 6) {
+        gearMax = g_carGearCaps[g_currentGear];
     }
 
-    if (clutchPressed) gas = 0.0f;
+    // ------------------------------------------------------------------------
+    // REAL RPM SIMULATION (wheel-coupled + flywheel inertia + slip zone)
+    // ------------------------------------------------------------------------
+    static float s_rpmNorm = 0.11f;
+    static float s_limiterTimer = 0.0f;
+    const float idleNorm = std::clamp(g_cfg.idleRpm / std::max(3000.0f, g_cfg.redlineRpm), 0.08f, 0.20f);
 
-    // Stall check (only when engine is running, gearbox active, in gear, clutch engaged)
+    if (!g_engineOn) {
+        s_rpmNorm = std::max(0.0f, s_rpmNorm - 1.8f * dt);
+    } else {
+        // Free-rev target (driven purely by throttle)
+        float freeTarget = idleNorm + g_telemetry.throttle * (1.0f - idleNorm);
+        // Wheel-coupled target (locked to vehicle speed / gear ratio)
+        float wheelTarget = (gearMax > 1.0f)
+            ? (idleNorm + std::clamp(speedKmh / gearMax, 0.0f, 1.04f) * (1.0f - idleNorm))
+            : idleNorm;
+
+        // Compute coupling factor: 0.0 = decoupled (Neutral / full clutch), 1.0 = locked
+        float coupling = 1.0f;
+        if (g_currentGear == 0) {
+            coupling = 0.0f;
+        } else if (g_cfg.clutchEnabled) {
+            if (g_telemetry.clutch >= g_cfg.clutchBitePoint) {
+                coupling = 0.0f;
+            } else if (g_telemetry.clutch > g_cfg.clutchDeadzone) {
+                // Smooth slip zone between deadzone and bite point
+                coupling = 1.0f - (g_telemetry.clutch - g_cfg.clutchDeadzone) /
+                                  std::max(0.05f, g_cfg.clutchBitePoint - g_cfg.clutchDeadzone);
+            }
+        }
+
+        // Blend decoupled engine speed (flywheel inertia) with wheel-coupled speed
+        float targetRpm = freeTarget * (1.0f - coupling) + wheelTarget * coupling;
+        float upRate   = (coupling < 0.5f) ? 4.2f : 7.5f;   // Free-rev climbs with flywheel inertia
+        float downRate = (coupling < 0.5f) ? 2.6f : 6.0f;   // Natural flywheel fall-off on lift
+        float rate = (targetRpm > s_rpmNorm) ? upRate : downRate;
+        s_rpmNorm += (targetRpm - s_rpmNorm) * std::clamp(rate * dt, 0.0f, 1.0f);
+    }
+    s_rpmNorm = std::clamp(s_rpmNorm, 0.0f, 1.0f);
+
+    // Rev limiter fuel-cut bounce above 97% RPM
+    bool hitLimit = false;
+    bool limiterCut = false;
+    if (g_engineOn && s_rpmNorm >= 0.97f && g_telemetry.throttle > 0.1f) {
+        hitLimit = true;
+        s_limiterTimer += dt;
+        if (fmodf(s_limiterTimer, 0.09f) < 0.045f) {
+            limiterCut = true;
+            s_rpmNorm = 0.95f;
+        }
+    } else {
+        s_limiterTimer = 0.0f;
+    }
+
+    g_telemetry.rpmNorm  = s_rpmNorm;
+    g_telemetry.rpmValue = s_rpmNorm * g_cfg.redlineRpm;
+
+    // Stall check
+    static float s_stallAccum = 0.0f;
     if (g_engineOn && g_cfg.enableStalling && g_cfg.gearboxEnabled && g_currentGear != 0 && !clutchPressed) {
-        bool launchStall = (speedKmh < g_cfg.stallSpeedKmh && g_telemetry.throttle < 0.22f && s_rpmNorm < 0.22f);
+        bool launchStall = (speedKmh < g_cfg.stallSpeedKmh && g_telemetry.throttle < 0.22f && s_rpmNorm < (idleNorm + 0.06f));
         bool highGearBog = (g_currentGear >= 3 && speedKmh < 8.0f && g_telemetry.throttle < 0.35f);
         if (launchStall || highGearBog) {
             s_stallAccum += dt * (highGearBog ? 1.8f : 1.0f);
@@ -960,98 +1051,33 @@ static void UpdateGearboxAndVehicle(void* veh) {
         s_stallAccum = 0.0f;
     }
 
-    // Engine off / stalled blocks throttle completely
-    if (!g_engineOn) {
+    // Applied gas using real RPM torque curve
+    float gas = g_telemetry.throttle;
+    if (!g_engineOn || clutchPressed || limiterCut) {
         gas = 0.0f;
-    }
-
-    // Smooth arcade RPM
-    float targetRpm = 0.0f;
-    if (g_engineOn) {
-        bool freeRev = (g_currentGear == 0) || clutchPressed;
-        if (freeRev) {
-            targetRpm = 0.08f + g_telemetry.throttle * 0.87f;
-        } else if (gearMax > 1.0f) {
-            targetRpm = 0.12f + std::clamp(speedKmh / gearMax, 0.0f, 1.0f) * 0.85f;
-        } else {
-            targetRpm = 0.08f;
-        }
-    }
-    float rpmLerp = (targetRpm > s_rpmNorm) ? 0.18f : 0.10f;
-    s_rpmNorm += (targetRpm - s_rpmNorm) * rpmLerp;
-    g_telemetry.rpmNorm = std::clamp(s_rpmNorm, 0.0f, 1.0f);
-
-    // Drivetrain-aware Clutch Kick (RWD / AWD / FWD from handling.cfg)
-    static bool  s_wasClutchDown   = false;
-    static float s_peakClutchRpm   = 0.0f;
-    static float s_kickTimer       = 0.0f;
-    static float s_kickStrength    = 0.0f;
-
-    if (g_cfg.clutchKickEnabled && g_cfg.clutchEnabled && g_engineOn) {
-        if (clutchPressed) {
-            s_wasClutchDown = true;
-            if (g_telemetry.rpmNorm > s_peakClutchRpm) s_peakClutchRpm = g_telemetry.rpmNorm;
-        } else if (s_wasClutchDown && g_telemetry.clutch < g_cfg.clutchBitePoint * 0.7f) {
-            if (g_currentGear >= 1 && g_currentGear <= 3 &&
-                g_telemetry.throttle > 0.35f && s_peakClutchRpm > 0.45f) {
-                s_kickTimer = 0.28f;
-                s_kickStrength = std::clamp((s_peakClutchRpm - 0.35f) / 0.65f, 0.3f, 1.0f) * g_cfg.clutchKickStrength;
-                LogMsg("CLUTCH KICK! drive=%c gear=%d peakRpm=%.2f steer=%.2f",
-                       g_carDriveType, g_currentGear, s_peakClutchRpm, g_telemetry.steer);
-                if (g_cfg.ffbEnabled) TriggerRumble(5500, 150);
+    } else if (g_cfg.gearboxEnabled) {
+        float rpmTq = EngineTorqueCurve(s_rpmNorm);
+        if (g_currentGear == 0) {
+            if (g_cfg.neutralBlocksThrottle) gas = 0.0f;
+        } else if (g_currentGear == -1) {
+            if (speedKmh >= gearMax) { gas = 0.0f; hitLimit = true; }
+            else gas = -g_telemetry.throttle * kReverseTorque * rpmTq;
+        } else if (g_currentGear >= 1 && g_currentGear <= 6) {
+            if (speedKmh >= gearMax) { gas = 0.0f; hitLimit = true; }
+            else {
+                float tq = kGearTorque[g_currentGear] * rpmTq;
+                if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) tq *= 0.45f;
+                gas = g_telemetry.throttle * tq;
             }
-            s_wasClutchDown = false;
-            s_peakClutchRpm = 0.0f;
-        }
-    } else {
-        s_wasClutchDown = false;
-        s_peakClutchRpm = 0.0f;
-        s_kickTimer = 0.0f;
-    }
-
-    g_telemetry.clutchKickActive = (s_kickTimer > 0.0f);
-    if (s_kickTimer > 0.0f) {
-        float kickFade = s_kickTimer / 0.28f;
-        s_kickTimer = std::max(0.0f, s_kickTimer - dt);
-
-        // Torque surge while kicking
-        if (gas > 0.0f) {
-            gas = std::min(1.0f, gas + 0.35f * s_kickStrength * kickFade);
-        }
-
-        // Yaw angular-velocity kick (GTA SA m_vecTurnSpeed.z: + = left, - = right)
-        float steerDir = -g_telemetry.steer;
-        if (fabsf(steerDir) > 0.08f) {
-            float yawFactor = 0.0f;
-            if (g_carDriveType == 'R')      yawFactor =  1.00f; // RWD / FR: strong rear breakaway
-            else if (g_carDriveType == '4') yawFactor =  0.45f; // AWD / 4WD: tight power-slide
-            else if (g_carDriveType == 'F') yawFactor = -0.20f; // FWD / FF: slight understeer push
-
-            float* turnZ = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 8);
-            float deltaYaw = steerDir * yawFactor * g_cfg.clutchKickYawStrength * s_kickStrength * kickFade * (dt * 60.0f);
-            *turnZ = std::clamp(*turnZ + deltaYaw, -0.35f, 0.35f);
         }
     }
 
-    // Realistic softer brake + prevent brake pedal from reversing unless in R
-    float brkOut = std::clamp(g_telemetry.brake * g_cfg.brakeStrength, 0.0f, 1.0f);
-    if (g_cfg.gearboxEnabled && g_currentGear != -1 && speedKmh < 3.0f) {
-        brkOut = 0.0f;
-    }
-
-    g_telemetry.engineOn      = g_engineOn;
-    g_telemetry.engineStalled = g_engineStalled;
-    g_telemetry.gearMaxKmh    = gearMax;
-    g_telemetry.appliedGas    = gas;
-    g_telemetry.appliedBrake  = brkOut;
-    g_telemetry.hitLimiter    = hitLimit;
-
-    // Live G-Force calculation (projected onto vehicle's CMatrix forward/right axes)
+    // Live G-Force (projected onto car CMatrix forward/right axes)
     static bool  s_hasPrevG = false;
     static float s_prevGVx  = 0.0f, s_prevGVy = 0.0f, s_prevGVz = 0.0f;
     static float s_gLatSm   = 0.0f, s_gLonSm  = 0.0f;
     if (s_hasPrevG && dt > 0.002f) {
-        float ax = (vx - s_prevGVx) * 50.0f / dt; // m/s^2 approx (GTA speed units * 50 ~ m/s)
+        float ax = (vx - s_prevGVx) * 50.0f / dt;
         float ay = (vy - s_prevGVy) * 50.0f / dt;
         float az = (vz - s_prevGVz) * 50.0f / dt;
         float rawLon = 0.0f, rawLat = 0.0f;
@@ -1066,16 +1092,14 @@ static void UpdateGearboxAndVehicle(void* veh) {
             rawLat = (ax * rx + ay * ry + az * rz) / 9.81f;
             rawLon = (ax * fx + ay * fy + az * fz) / 9.81f;
         }
-        rawLat = std::clamp(rawLat, -1.8f, 1.8f);
-        rawLon = std::clamp(rawLon, -1.8f, 1.8f);
-        s_gLatSm += (rawLat - s_gLatSm) * 0.22f;
-        s_gLonSm += (rawLon - s_gLonSm) * 0.22f;
+        s_gLatSm += (std::clamp(rawLat, -1.8f, 1.8f) - s_gLatSm) * 0.22f;
+        s_gLonSm += (std::clamp(rawLon, -1.8f, 1.8f) - s_gLonSm) * 0.22f;
     }
     s_prevGVx = vx; s_prevGVy = vy; s_prevGVz = vz; s_hasPrevG = true;
     g_telemetry.gLat = s_gLatSm;
     g_telemetry.gLon = s_gLonSm;
 
-    // Turbo boost simulation (works on every car; round gauge displays vacuum -> boost BAR)
+    // Turbo boost simulation (works on every car)
     static float s_boostNorm = 0.0f;
     float maxBar = std::max(0.2f, g_cfg.turboMaxBar);
     float targetBoost = 0.0f;
@@ -1084,9 +1108,8 @@ static void UpdateGearboxAndVehicle(void* veh) {
             float rpmBand = std::clamp((g_telemetry.rpmNorm - g_cfg.turboSpoolRpm) / std::max(0.1f, 1.0f - g_cfg.turboSpoolRpm), 0.0f, 1.0f);
             targetBoost = rpmBand * g_telemetry.throttle;
         }
-        float spoolRate = (targetBoost > s_boostNorm) ? (2.2f * dt) : (5.5f * dt); // Lag on spool, fast drop on lift-off
+        float spoolRate = (targetBoost > s_boostNorm) ? (2.2f * dt) : (5.5f * dt);
         s_boostNorm += (targetBoost - s_boostNorm) * std::clamp(spoolRate, 0.0f, 1.0f);
-        // Subtle boost torque surge when building pressure
         if (gas > 0.0f && g_cfg.turboBoostPower > 0.0f) {
             gas = std::min(1.0f, gas * (1.0f + s_boostNorm * g_cfg.turboBoostPower));
         }
@@ -1094,12 +1117,28 @@ static void UpdateGearboxAndVehicle(void* veh) {
         s_boostNorm *= std::max(0.0f, 1.0f - 6.0f * dt);
     }
     g_telemetry.boostNorm = std::clamp(s_boostNorm, 0.0f, 1.0f);
-    // Vacuum (-0.4 BAR off throttle) smoothly sweeps to +maxBar at full boost
     g_telemetry.boostBar = g_engineOn
         ? (-0.4f * (1.0f - g_telemetry.boostNorm) + maxBar * g_telemetry.boostNorm)
         : 0.0f;
 
-    // Direct CVehicle input injection
+    // Realistic softer brake + engine braking + anti-reverse at stop
+    float brkOut = std::clamp(g_telemetry.brake * g_cfg.brakeStrength, 0.0f, 1.0f);
+    if (g_engineOn && !clutchPressed && g_currentGear >= 1 && g_telemetry.throttle < 0.05f &&
+        speedKmh > 10.0f && s_rpmNorm > 0.35f) {
+        float eb = (s_rpmNorm - 0.35f) / 0.65f * g_cfg.engineBraking;
+        brkOut = std::clamp(brkOut + eb, 0.0f, 1.0f);
+    }
+    if (g_cfg.gearboxEnabled && g_currentGear != -1 && speedKmh < 3.0f) {
+        brkOut = 0.0f;
+    }
+
+    g_telemetry.engineOn      = g_engineOn;
+    g_telemetry.engineStalled = g_engineStalled;
+    g_telemetry.gearMaxKmh    = gearMax;
+    g_telemetry.appliedGas    = gas;
+    g_telemetry.appliedBrake  = brkOut;
+    g_telemetry.hitLimiter    = hitLimit;
+
     if (g_cfg.directVehicleWrite) {
         float steerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad;
         *reinterpret_cast<float*>(v + GTASA::VEH_STEER_ANGLE) = steerRad;
@@ -1114,7 +1153,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
 }
 
 // ============================================================================
-// Direct3D 9 Initial D Arcade-Style HUD (Smooth Circular RPM + Crisp GDI Font)
+// Direct3D 9 Split HUD (Analog Needle Dials Bottom-Right + Minimap Panel Left)
 // ============================================================================
 struct HudVertex {
     float x, y, z, rhw;
@@ -1139,7 +1178,6 @@ static constexpr int      FONT_ATLAS_SZ = 512;
 
 static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
     if (g_fontTex) return;
-
     HDC hdc = CreateCompatibleDC(nullptr);
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
@@ -1151,19 +1189,13 @@ static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
 
     void* bits = nullptr;
     HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bmp || !bits) {
-        if (bmp) DeleteObject(bmp);
-        DeleteDC(hdc);
-        return;
-    }
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(hdc); return; }
 
     HGDIOBJ oldBmp = SelectObject(hdc, bmp);
     memset(bits, 0, FONT_ATLAS_SZ * FONT_ATLAS_SZ * 4);
-
-    HFONT font = CreateFontA(
-        26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        ANSI_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial");
+    HFONT font = CreateFontA(26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                             ANSI_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial");
     HGDIOBJ oldFont = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, RGB(255, 255, 255));
@@ -1187,8 +1219,7 @@ static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
             for (int y = 0; y < FONT_ATLAS_SZ; ++y) {
                 auto* dst = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(lr.pBits) + y * lr.Pitch);
                 for (int x = 0; x < FONT_ATLAS_SZ; ++x) {
-                    uint32_t p = src[y * FONT_ATLAS_SZ + x];
-                    uint8_t lum = static_cast<uint8_t>(p & 0xFF);
+                    uint8_t lum = static_cast<uint8_t>(src[y * FONT_ATLAS_SZ + x] & 0xFF);
                     dst[x] = (static_cast<uint32_t>(lum) << 24) | 0x00FFFFFF;
                 }
             }
@@ -1206,6 +1237,106 @@ static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
     DeleteDC(hdc);
 }
 
+// Optional uncompressed 24/32-bit BMP loader (e.g. LogiWheelSA\gforce.bmp exported from GTA SA)
+static IDirect3DTexture9* TryLoadBmpTexture(IDirect3DDevice9* dev, const std::string& path) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return nullptr;
+    uint8_t hdr[54] = {};
+    if (fread(hdr, 1, 54, f) != 54 || hdr[0] != 'B' || hdr[1] != 'M') { fclose(f); return nullptr; }
+    uint32_t dataOff = *reinterpret_cast<uint32_t*>(hdr + 10);
+    int32_t  w       = *reinterpret_cast<int32_t*>(hdr + 18);
+    int32_t  h       = *reinterpret_cast<int32_t*>(hdr + 22);
+    uint16_t bpp     = *reinterpret_cast<uint16_t*>(hdr + 28);
+    if (w <= 0 || w > 512 || abs(h) <= 0 || abs(h) > 512 || (bpp != 24 && bpp != 32)) { fclose(f); return nullptr; }
+
+    int absH = abs(h);
+    bool topDown = (h < 0);
+    int bytesPerPx = bpp / 8;
+    int rowStride = (w * bytesPerPx + 3) & ~3;
+    fseek(f, dataOff, SEEK_SET);
+
+    IDirect3DTexture9* tex = nullptr;
+    if (FAILED(dev->CreateTexture(w, absH, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) || !tex) {
+        fclose(f); return nullptr;
+    }
+    D3DLOCKED_RECT lr = {};
+    if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, 0))) {
+        std::string rowBuf(rowStride, 0);
+        for (int y = 0; y < absH; ++y) {
+            if (fread(rowBuf.data(), 1, rowStride, f) != static_cast<size_t>(rowStride)) break;
+            int dstY = topDown ? y : (absH - 1 - y);
+            auto* dst = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(lr.pBits) + dstY * lr.Pitch);
+            for (int x = 0; x < w; ++x) {
+                uint8_t b = static_cast<uint8_t>(rowBuf[x * bytesPerPx + 0]);
+                uint8_t g = static_cast<uint8_t>(rowBuf[x * bytesPerPx + 1]);
+                uint8_t r = static_cast<uint8_t>(rowBuf[x * bytesPerPx + 2]);
+                uint8_t a = (bytesPerPx == 4) ? static_cast<uint8_t>(rowBuf[x * bytesPerPx + 3]) : 255;
+                dst[x] = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+            }
+        }
+        tex->UnlockRect(0);
+    } else {
+        tex->Release();
+        tex = nullptr;
+    }
+    fclose(f);
+    if (tex) LogMsg("Loaded custom decal texture: %s (%dx%d)", path.c_str(), w, absH);
+    return tex;
+}
+
+static void BuildPoolBallTexture(IDirect3DDevice9* dev) {
+    if (g_poolBallTex) return;
+    // Try user-supplied exported GTA SA pool-ball BMP first
+    g_poolBallTex = TryLoadBmpTexture(dev, g_baseDir + "LogiWheelSA\\gforce.bmp");
+    if (g_poolBallTex) return;
+
+    // Procedural glossy 3D pool-ball fallback
+    constexpr int SZ = 128;
+    IDirect3DTexture9* tex = nullptr;
+    if (FAILED(dev->CreateTexture(SZ, SZ, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) || !tex) return;
+
+    D3DLOCKED_RECT lr = {};
+    if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, 0))) {
+        const float half = (SZ - 1) * 0.5f;
+        for (int y = 0; y < SZ; ++y) {
+            auto* dst = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(lr.pBits) + y * lr.Pitch);
+            for (int x = 0; x < SZ; ++x) {
+                float nx = (x - half) / half;
+                float ny = (y - half) / half;
+                float r2 = nx * nx + ny * ny;
+                if (r2 > 1.0f) { dst[x] = 0x00000000; continue; }
+                float nz = sqrtf(std::max(0.0f, 1.0f - r2));
+                float lx = -0.35f, ly = -0.45f, lz = 0.82f;
+                float diff = std::max(0.0f, nx * lx + ny * ly + nz * lz);
+                float hx = lx, hy = ly, hz = lz + 1.0f;
+                float hLen = sqrtf(hx * hx + hy * hy + hz * hz);
+                hx /= hLen; hy /= hLen; hz /= hLen;
+                float spec = powf(std::max(0.0f, nx * hx + ny * hy + nz * hz), 28.0f);
+
+                float rDist = sqrtf(r2);
+                bool ring = (fabsf(rDist - 0.35f) < 0.018f) || (fabsf(rDist - 0.70f) < 0.018f);
+                bool cross = (fabsf(nx) < 0.014f || fabsf(ny) < 0.014f) && rDist < 0.90f;
+
+                float baseR = 26.0f + diff * 68.0f + spec * 210.0f;
+                float baseG = 30.0f + diff * 74.0f + spec * 215.0f;
+                float baseB = 38.0f + diff * 86.0f + spec * 225.0f;
+                if (rDist > 0.92f) { baseR += 35.0f; baseG += 45.0f; baseB += 60.0f; }
+                if (ring || cross) { baseR += 48.0f; baseG += 70.0f; baseB += 90.0f; }
+
+                uint8_t cr = static_cast<uint8_t>(std::clamp(baseR, 0.0f, 255.0f));
+                uint8_t cg = static_cast<uint8_t>(std::clamp(baseG, 0.0f, 255.0f));
+                uint8_t cb = static_cast<uint8_t>(std::clamp(baseB, 0.0f, 255.0f));
+                uint8_t ca = (rDist > 0.96f) ? static_cast<uint8_t>(std::clamp((1.0f - rDist) / 0.04f, 0.0f, 1.0f) * 230.0f) : 230;
+                dst[x] = (static_cast<uint32_t>(ca) << 24) | (static_cast<uint32_t>(cr) << 16) | (static_cast<uint32_t>(cg) << 8) | static_cast<uint32_t>(cb);
+            }
+        }
+        tex->UnlockRect(0);
+        g_poolBallTex = tex;
+    } else {
+        tex->Release();
+    }
+}
+
 static void DrawRect(IDirect3DDevice9* dev, float x, float y, float w, float h, DWORD col) {
     HudVertex v[4] = {
         { x,     y,     0.0f, 1.0f, col },
@@ -1214,6 +1345,37 @@ static void DrawRect(IDirect3DDevice9* dev, float x, float y, float w, float h, 
         { x + w, y + h, 0.0f, 1.0f, col },
     };
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(HudVertex));
+}
+
+static void DrawThickLine(IDirect3DDevice9* dev, float x0, float y0, float x1, float y1, float halfW, DWORD col) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.001f) return;
+    float nx = -dy / len * halfW;
+    float ny =  dx / len * halfW;
+    HudVertex v[4] = {
+        { x0 + nx, y0 + ny, 0.0f, 1.0f, col },
+        { x0 - nx, y0 - ny, 0.0f, 1.0f, col },
+        { x1 + nx, y1 + ny, 0.0f, 1.0f, col },
+        { x1 - nx, y1 - ny, 0.0f, 1.0f, col },
+    };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(HudVertex));
+}
+
+static void DrawTexturedQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, float x, float y, float w, float h, DWORD col) {
+    if (!tex) return;
+    dev->SetTexture(0, tex);
+    dev->SetFVF(HUD_TEX_FVF);
+    HudTexVertex v[4] = {
+        { x,     y,     0.0f, 1.0f, col, 0.0f, 0.0f },
+        { x + w, y,     0.0f, 1.0f, col, 1.0f, 0.0f },
+        { x,     y + h, 0.0f, 1.0f, col, 0.0f, 1.0f },
+        { x + w, y + h, 0.0f, 1.0f, col, 1.0f, 1.0f },
+    };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(HudTexVertex));
+    dev->SetTexture(0, nullptr);
+    dev->SetFVF(HUD_FVF);
 }
 
 static void DrawSmoothText(IDirect3DDevice9* dev, float x, float y, float scale, DWORD col, const char* txt) {
@@ -1275,81 +1437,6 @@ static void DrawFilledCircle(IDirect3DDevice9* dev, float cx, float cy, float r,
     dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, segments, verts, sizeof(HudVertex));
 }
 
-static void BuildPoolBallTexture(IDirect3DDevice9* dev) {
-    if (g_poolBallTex) return;
-    constexpr int SZ = 128;
-    IDirect3DTexture9* tex = nullptr;
-    if (FAILED(dev->CreateTexture(SZ, SZ, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) || !tex)
-        return;
-
-    D3DLOCKED_RECT lr = {};
-    if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, 0))) {
-        const float half = (SZ - 1) * 0.5f;
-        for (int y = 0; y < SZ; ++y) {
-            auto* dst = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(lr.pBits) + y * lr.Pitch);
-            for (int x = 0; x < SZ; ++x) {
-                float nx = (x - half) / half;
-                float ny = (y - half) / half;
-                float r2 = nx * nx + ny * ny;
-                if (r2 > 1.0f) {
-                    dst[x] = 0x00000000;
-                    continue;
-                }
-                float nz = sqrtf(std::max(0.0f, 1.0f - r2));
-                // Glossy pool-ball 3D Lambert + tight specular highlight
-                float lx = -0.35f, ly = -0.45f, lz = 0.82f;
-                float diff = std::max(0.0f, nx * lx + ny * ly + nz * lz);
-                float hx = lx, hy = ly, hz = lz + 1.0f;
-                float hLen = sqrtf(hx * hx + hy * hy + hz * hz);
-                hx /= hLen; hy /= hLen; hz /= hLen;
-                float spec = powf(std::max(0.0f, nx * hx + ny * hy + nz * hz), 28.0f);
-
-                // Dark obsidian 8-ball style sheen with crisp concentric G-rings
-                float rDist = sqrtf(r2);
-                bool ring = (fabsf(rDist - 0.35f) < 0.018f) || (fabsf(rDist - 0.70f) < 0.018f);
-                bool cross = (fabsf(nx) < 0.014f || fabsf(ny) < 0.014f) && rDist < 0.90f;
-
-                float baseR = 26.0f + diff * 68.0f + spec * 210.0f;
-                float baseG = 30.0f + diff * 74.0f + spec * 215.0f;
-                float baseB = 38.0f + diff * 86.0f + spec * 225.0f;
-
-                // Subtle white rim near edge of ball
-                if (rDist > 0.92f) {
-                    baseR += 35.0f; baseG += 45.0f; baseB += 60.0f;
-                }
-                if (ring || cross) {
-                    baseR += 48.0f; baseG += 70.0f; baseB += 90.0f;
-                }
-
-                uint8_t cr = static_cast<uint8_t>(std::clamp(baseR, 0.0f, 255.0f));
-                uint8_t cg = static_cast<uint8_t>(std::clamp(baseG, 0.0f, 255.0f));
-                uint8_t cb = static_cast<uint8_t>(std::clamp(baseB, 0.0f, 255.0f));
-                uint8_t ca = (rDist > 0.96f) ? static_cast<uint8_t>(std::clamp((1.0f - rDist) / 0.04f, 0.0f, 1.0f) * 230.0f) : 230;
-                dst[x] = (static_cast<uint32_t>(ca) << 24) | (static_cast<uint32_t>(cr) << 16) | (static_cast<uint32_t>(cg) << 8) | static_cast<uint32_t>(cb);
-            }
-        }
-        tex->UnlockRect(0);
-        g_poolBallTex = tex;
-    } else {
-        tex->Release();
-    }
-}
-
-static void DrawTexturedQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, float x, float y, float w, float h, DWORD col) {
-    if (!tex) return;
-    dev->SetTexture(0, tex);
-    dev->SetFVF(HUD_TEX_FVF);
-    HudTexVertex v[4] = {
-        { x,     y,     0.0f, 1.0f, col, 0.0f, 0.0f },
-        { x + w, y,     0.0f, 1.0f, col, 1.0f, 0.0f },
-        { x,     y + h, 0.0f, 1.0f, col, 0.0f, 1.0f },
-        { x + w, y + h, 0.0f, 1.0f, col, 1.0f, 1.0f },
-    };
-    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(HudTexVertex));
-    dev->SetTexture(0, nullptr);
-    dev->SetFVF(HUD_FVF);
-}
-
 static void RenderHUD(IDirect3DDevice9* dev) {
     if (!g_cfg.hudEnabled || !g_telemetry.inVehicle) return;
     BuildSmoothFontAtlas(dev);
@@ -1383,100 +1470,174 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
     const float s = std::clamp(g_cfg.hudScale, 0.7f, 2.0f);
-
-    const float rOuter = 68.0f * s;
-    const float rInner = 54.0f * s;
-    const float rightAreaW = 148.0f * s;
-    const float cx = static_cast<float>(vp.Width) - rightAreaW - rOuter - g_cfg.hudOffsetRight;
-    const float cy = static_cast<float>(vp.Height) - rOuter - g_cfg.hudOffsetBottom - 10.0f * s;
-
-    // 1. Circular dark dial backing
-    DrawFilledCircle(dev, cx, cy, rOuter + 6.0f * s, 48, 0xCC0D1017);
-
-    // 2. Track arc
+    const float kDeg2Rad = 3.14159265f / 180.0f;
     const float startDeg = 135.0f;
     const float sweepDeg = 270.0f;
-    DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg, startDeg + sweepDeg, 48, 0xAA232936);
 
-    // 3. Redline zone
-    DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg + sweepDeg * 0.80f, startDeg + sweepDeg, 16, 0x66FF2B2B);
+    // ------------------------------------------------------------------------
+    // BOTTOM-RIGHT: Twin Analog Needle Dials (Big RPM + Smaller Speedometer)
+    // ------------------------------------------------------------------------
+    const float rSpd = std::clamp(g_cfg.hudSpeedoRadius, 36.0f, 110.0f) * s;
+    const float rRpm = std::clamp(g_cfg.hudRpmRadius,    56.0f, 140.0f) * s;
 
-    // 4. Live RPM arc fill
-    float rpm = std::clamp(g_telemetry.rpmNorm, 0.0f, 1.0f);
-    if (g_telemetry.hitLimiter && g_telemetry.engineOn) rpm = 0.98f;
-    DWORD arcCol = (rpm >= 0.82f || (g_telemetry.hitLimiter && g_telemetry.engineOn)) ? 0xFFFF3030 :
-                   (rpm >= 0.65f) ? 0xFFFFAA22 : 0xFF33B8FF;
-    DrawArcRing(dev, cx, cy, rInner, rOuter, startDeg, startDeg + sweepDeg * rpm, 48, arcCol);
+    const float scx = static_cast<float>(vp.Width) - rSpd - g_cfg.hudOffsetRight;
+    const float scy = static_cast<float>(vp.Height) - rSpd - g_cfg.hudOffsetBottom - 8.0f * s;
+    const float rcx = scx - rSpd - rRpm - 14.0f * s;
+    const float rcy = static_cast<float>(vp.Height) - rRpm - g_cfg.hudOffsetBottom - 8.0f * s;
 
-    // 5. Big smooth Gear letter centered inside circle
+    // --- 1. BIG ANALOG RPM TACHOMETER ---
+    DrawFilledCircle(dev, rcx, rcy, rRpm + 5.0f * s, 48, 0xD80D1017);
+    DrawArcRing(dev, rcx, rcy, rRpm - 4.0f * s, rRpm, startDeg, startDeg + sweepDeg, 48, 0xAA3A4456);
+    // Redline arc (6.5k - 8k)
+    DrawArcRing(dev, rcx, rcy, rRpm - 9.0f * s, rRpm - 1.0f * s,
+                startDeg + sweepDeg * 0.80f, startDeg + sweepDeg, 16, 0xDDFF2B2B);
+
+    // Tick marks (0..8 major + half ticks)
+    for (int i = 0; i <= 16; ++i) {
+        float t = static_cast<float>(i) / 16.0f;
+        float ang = (startDeg + sweepDeg * t) * kDeg2Rad;
+        bool major = (i % 2 == 0);
+        bool red = (i >= 13);
+        float r0 = rRpm - (major ? 14.0f : 9.0f) * s;
+        float r1 = rRpm - 3.0f * s;
+        DWORD tc = red ? 0xFFFF3838 : (major ? 0xFFFFFFFF : 0xFF9AA4B2);
+        DrawThickLine(dev, rcx + cosf(ang) * r0, rcy + sinf(ang) * r0,
+                      rcx + cosf(ang) * r1, rcy + sinf(ang) * r1, (major ? 1.6f : 0.9f) * s, tc);
+        if (major) {
+            char lbl[2] = { static_cast<char>('0' + (i / 2)), 0 };
+            float rl = rRpm - 26.0f * s;
+            DrawSmoothText(dev, rcx + cosf(ang) * rl - 5.0f * s, rcy + sinf(ang) * rl - 8.0f * s,
+                           0.48f * s, tc, lbl);
+        }
+    }
+
+    // RPM digital gear + drivetrain inside dial
     char gearStr[2] = { 'N', 0 };
     if (g_telemetry.gear == -1) gearStr[0] = 'R';
     else if (g_telemetry.gear >= 1 && g_telemetry.gear <= 6) gearStr[0] = static_cast<char>('0' + g_telemetry.gear);
     DWORD gearCol = (g_telemetry.gear == -1) ? 0xFFFF4D4D : (g_telemetry.hitLimiter ? 0xFFFFCC33 : 0xFFFFFFFF);
-    DrawSmoothText(dev, cx - 14.0f * s, cy - 26.0f * s, 2.0f * s, gearCol, gearStr);
+    DrawSmoothText(dev, rcx - 9.0f * s, rcy + 14.0f * s, 1.10f * s, gearCol, gearStr);
+    const char* dtLbl = (g_telemetry.driveType == '4') ? "AWD" :
+                        (g_telemetry.driveType == 'F') ? "FWD" : "RWD";
+    DrawSmoothText(dev, rcx - 14.0f * s, rcy + 46.0f * s, 0.44f * s, 0xFF33B8FF, dtLbl);
 
-    // Subtle RPM label at bottom of circle
-    char rpmBuf[16];
-    sprintf_s(rpmBuf, "%4.0f", rpm * 8000.0f);
-    DrawSmoothText(dev, cx - 18.0f * s, cy + 28.0f * s, 0.62f * s, 0xFFB5C0D0, rpmBuf);
+    // RPM needle/hand
+    float rpmNorm = std::clamp(g_telemetry.rpmNorm, 0.0f, 1.0f);
+    float rpmAng = (startDeg + sweepDeg * rpmNorm) * kDeg2Rad;
+    DWORD needleCol = (rpmNorm >= 0.80f || g_telemetry.hitLimiter) ? 0xFFFF3030 : 0xFFFF6622;
+    DrawThickLine(dev, rcx - cosf(rpmAng) * 12.0f * s, rcy - sinf(rpmAng) * 12.0f * s,
+                  rcx + cosf(rpmAng) * (rRpm - 14.0f * s), rcy + sinf(rpmAng) * (rRpm - 14.0f * s),
+                  2.2f * s, needleCol);
+    DrawFilledCircle(dev, rcx, rcy, 7.0f * s, 16, 0xFF222936);
+    DrawFilledCircle(dev, rcx, rcy, 3.8f * s, 12, needleCol);
 
-    // Status badges (OFF / STALL / KICK / CAM LOCK) above circle
+    // Status badge above RPM dial
     if (!g_telemetry.engineOn) {
         DWORD badgeCol = g_telemetry.engineStalled ? 0xEEFF3030 : 0xEEFFAA22;
         const char* badgeTxt = g_telemetry.engineStalled ? "STALL" : "ENG OFF";
-        DrawRect(dev, cx - 42.0f * s, cy - rOuter - 28.0f * s, 84.0f * s, 18.0f * s, badgeCol);
-        DrawSmoothText(dev, cx - (g_telemetry.engineStalled ? 22.0f : 30.0f) * s,
-                       cy - rOuter - 27.0f * s, 0.54f * s, 0xFF111111, badgeTxt);
-    } else if (g_telemetry.clutchKickActive) {
-        DrawRect(dev, cx - 34.0f * s, cy - rOuter - 28.0f * s, 68.0f * s, 18.0f * s, 0xEE3BE374);
-        DrawSmoothText(dev, cx - 22.0f * s, cy - rOuter - 27.0f * s, 0.54f * s, 0xFF111111, "KICK");
+        DrawRect(dev, rcx - 42.0f * s, rcy - rRpm - 26.0f * s, 84.0f * s, 18.0f * s, badgeCol);
+        DrawSmoothText(dev, rcx - (g_telemetry.engineStalled ? 22.0f : 30.0f) * s,
+                       rcy - rRpm - 25.0f * s, 0.52f * s, 0xFF111111, badgeTxt);
     } else if (g_telemetry.ffbTestActive) {
-        DrawRect(dev, cx - 42.0f * s, cy - rOuter - 28.0f * s, 84.0f * s, 18.0f * s, 0xEEFF9800);
-        DrawSmoothText(dev, cx - 34.0f * s, cy - rOuter - 27.0f * s, 0.54f * s, 0xFF111111, "FFB TEST");
+        DrawRect(dev, rcx - 42.0f * s, rcy - rRpm - 26.0f * s, 84.0f * s, 18.0f * s, 0xEEFF9800);
+        DrawSmoothText(dev, rcx - 34.0f * s, rcy - rRpm - 25.0f * s, 0.52f * s, 0xFF111111, "FFB TEST");
     }
 
-    // 6. Right-side readout: Speed (KM/H) next to circle
-    const float rx = cx + rOuter + 18.0f * s;
-    const float ry = cy - 42.0f * s;
-    DrawRect(dev, rx - 8.0f * s, ry - 12.0f * s, 138.0f * s, 108.0f * s, 0xCC0D1017);
-    DrawRect(dev, rx - 8.0f * s, ry - 12.0f * s, 138.0f * s, 2.5f * s,
-             (!g_telemetry.engineOn) ? 0xFFFFAA22 : (g_telemetry.hitLimiter ? 0xFFFF3030 : 0xFF33B8FF));
-
+    // --- 2. SMALLER ANALOG SPEEDOMETER (KM/H) ---
+    DrawFilledCircle(dev, scx, scy, rSpd + 4.0f * s, 40, 0xD80D1017);
+    DrawArcRing(dev, scx, scy, rSpd - 3.5f * s, rSpd, startDeg, startDeg + sweepDeg, 40, 0xAA3A4456);
+    for (int i = 0; i <= 12; ++i) {
+        float t = static_cast<float>(i) / 12.0f;
+        float ang = (startDeg + sweepDeg * t) * kDeg2Rad;
+        bool major = (i % 2 == 0);
+        float r0 = rSpd - (major ? 10.0f : 6.5f) * s;
+        float r1 = rSpd - 2.5f * s;
+        DrawThickLine(dev, scx + cosf(ang) * r0, scy + sinf(ang) * r0,
+                      scx + cosf(ang) * r1, scy + sinf(ang) * r1, (major ? 1.4f : 0.8f) * s,
+                      major ? 0xFFFFFFFF : 0xFF8C96A4);
+    }
     char spdBuf[16];
     sprintf_s(spdBuf, "%3.0f", g_telemetry.speedKmh);
-    DrawSmoothText(dev, rx, ry - 2.0f * s, 1.35f * s, 0xFFFFFFFF, spdBuf);
-    DrawSmoothText(dev, rx + 4.0f * s, ry + 34.0f * s, 0.62f * s, 0xFF9AA4B2, "KM/H");
+    DrawSmoothText(dev, scx - 16.0f * s, scy + 12.0f * s, 0.72f * s, 0xFFFFFFFF, spdBuf);
+    DrawSmoothText(dev, scx - 14.0f * s, scy + 32.0f * s, 0.36f * s, 0xFF9AA4B2, "KM/H");
 
-    // Drivetrain badge (RWD / AWD / FWD) under KM/H
-    const char* dtLbl = (g_telemetry.driveType == '4') ? "AWD" :
-                        (g_telemetry.driveType == 'F') ? "FWD" : "RWD";
-    DrawSmoothText(dev, rx + 4.0f * s, ry + 56.0f * s, 0.50f * s, 0xFF33B8FF, dtLbl);
+    float spdNorm = std::clamp(g_telemetry.speedKmh / std::max(60.0f, g_cfg.hudSpeedoMaxKmh), 0.0f, 1.0f);
+    float spdAng = (startDeg + sweepDeg * spdNorm) * kDeg2Rad;
+    DrawThickLine(dev, scx - cosf(spdAng) * 8.0f * s, scy - sinf(spdAng) * 8.0f * s,
+                  scx + cosf(spdAng) * (rSpd - 10.0f * s), scy + sinf(spdAng) * (rSpd - 10.0f * s),
+                  1.8f * s, 0xFF33B8FF);
+    DrawFilledCircle(dev, scx, scy, 5.0f * s, 12, 0xFF222936);
+    DrawFilledCircle(dev, scx, scy, 2.8f * s, 10, 0xFF33B8FF);
 
-    // 7. Three straight vertical pedal bars on the right side (C / B / T)
-    const float barBaseY = ry + 78.0f * s;
-    const float barH     = 72.0f * s;
+    // --- 3. Round Boost Gauge + G-Force Pool-Ball (left of RPM dial) ---
+    if (g_cfg.turboEnabled) {
+        const float bR  = 31.0f * s;
+        const float bIn = 24.5f * s;
+        const float bcx = rcx - rRpm - bR - 14.0f * s;
+        const float bcy = rcy + 30.0f * s;
+        DrawFilledCircle(dev, bcx, bcy, bR + 3.0f * s, 32, 0xCC0D1017);
+        DrawArcRing(dev, bcx, bcy, bIn, bR, 135.0f, 405.0f, 32, 0xAA232936);
+        float bn = std::clamp(g_telemetry.boostNorm, 0.0f, 1.0f);
+        DWORD bCol = (bn >= 0.78f) ? 0xFFFF3030 : (bn >= 0.45f ? 0xFFFFAA22 : 0xFF33B8FF);
+        if (g_telemetry.engineOn && bn > 0.01f) {
+            DrawArcRing(dev, bcx, bcy, bIn, bR, 135.0f, 135.0f + 270.0f * bn, 32, bCol);
+        }
+        char bBuf[16];
+        sprintf_s(bBuf, "%+.1f", g_telemetry.boostBar);
+        DrawSmoothText(dev, bcx - 15.0f * s, bcy - 9.0f * s, 0.50f * s, 0xFFFFFFFF, bBuf);
+        DrawSmoothText(dev, bcx - 12.0f * s, bcy + 8.0f * s, 0.36f * s, 0xFF9AA4B2, "BAR");
+    }
+    {
+        const float gR  = 31.0f * s;
+        const float gcx = rcx - rRpm - gR - 14.0f * s;
+        const float gcy = rcy - 44.0f * s;
+        if (g_poolBallTex) {
+            DrawTexturedQuad(dev, g_poolBallTex, gcx - gR, gcy - gR, gR * 2.0f, gR * 2.0f, 0xFFFFFFFF);
+        } else {
+            DrawFilledCircle(dev, gcx, gcy, gR, 32, 0xCC0D1017);
+        }
+        float maxG = 1.4f;
+        float gxNorm = std::clamp(-g_telemetry.gLat / maxG, -1.0f, 1.0f);
+        float gyNorm = std::clamp( g_telemetry.gLon / maxG, -1.0f, 1.0f);
+        float gLen = sqrtf(gxNorm * gxNorm + gyNorm * gyNorm);
+        if (gLen > 0.90f) { gxNorm = gxNorm / gLen * 0.90f; gyNorm = gyNorm / gLen * 0.90f; }
+        float dotX = gcx + gxNorm * (gR - 6.0f * s);
+        float dotY = gcy + gyNorm * (gR - 6.0f * s);
+        DrawFilledCircle(dev, dotX, dotY, 5.5f * s, 16, 0xEEFF3B30);
+        DrawFilledCircle(dev, dotX - 1.2f * s, dotY - 1.2f * s, 2.0f * s, 12, 0xFFFFFFFF);
+        DrawSmoothText(dev, gcx - 5.0f * s, gcy + gR + 1.0f * s, 0.36f * s, 0xFF9AA4B2, "G");
+    }
+
+    // ------------------------------------------------------------------------
+    // BOTTOM-LEFT (next to minimap): Original H-Shifter Gate + 3 Pedal Bars
+    // ------------------------------------------------------------------------
+    const float lx = static_cast<float>(g_cfg.hudLeftOffsetX) * s;
+    const float ly = static_cast<float>(vp.Height) - static_cast<float>(g_cfg.hudLeftOffsetBottom) * s - 92.0f * s;
+
+    // 3 straight vertical pedal bars (C / B / T)
+    DrawRect(dev, lx, ly, 58.0f * s, 92.0f * s, 0xCC0D1017);
+    DrawRect(dev, lx, ly, 58.0f * s, 2.0f * s, 0xFF33B8FF);
+    const float barBaseY = ly + 74.0f * s;
+    const float barH     = 62.0f * s;
     const float barW     = 11.0f * s;
-    const float barX0    = rx + 78.0f * s;
     auto drawBar = [&](float bx, float val, DWORD col, const char* lbl) {
         DrawRect(dev, bx, barBaseY - barH, barW, barH, 0xAA232936);
         float fh = std::clamp(val, 0.0f, 1.0f) * barH;
         DrawRect(dev, bx, barBaseY - fh, barW, fh, col);
-        DrawSmoothText(dev, bx + 1.0f * s, barBaseY + 2.0f * s, 0.45f * s, 0xFF9AA4B2, lbl);
+        DrawSmoothText(dev, bx + 1.0f * s, barBaseY + 2.0f * s, 0.44f * s, 0xFF9AA4B2, lbl);
     };
-    drawBar(barX0 +  0.0f * s, g_telemetry.clutch,   0xFF3DA5FF, "C");
-    drawBar(barX0 + 16.0f * s, g_telemetry.brake,    0xFFFF4545, "B");
-    drawBar(barX0 + 32.0f * s, g_telemetry.throttle, 0xFF3BE374, "T");
+    drawBar(lx +  8.0f * s, g_telemetry.clutch,   0xFF3DA5FF, "C");
+    drawBar(lx + 24.0f * s, g_telemetry.brake,    0xFFFF4545, "B");
+    drawBar(lx + 40.0f * s, g_telemetry.throttle, 0xFF3BE374, "T");
 
-    // 8. Real G27 H-shifter gate diagram above the right panel (1 3 5 / N/R / 2 4 6)
+    // Original H-shifter gate diagram right next to the pedal bars
     const int mg = std::clamp(g_telemetry.maxGears, 1, 6);
-    const float gx = rx - 8.0f * s;
-    const float gy = ry - 68.0f * s;
-    DrawRect(dev, gx, gy, 84.0f * s, 50.0f * s, 0xCC0D1017);
+    const float gx = lx + 64.0f * s;
+    const float gy = ly + 20.0f * s;
+    DrawRect(dev, gx, gy, 84.0f * s, 54.0f * s, 0xCC0D1017);
     DrawRect(dev, gx, gy, 84.0f * s, 2.0f * s, 0xFF33B8FF);
-
     char topRow[3] = { '1', (mg >= 3) ? '3' : 'X', (mg >= 5) ? '5' : 'X' };
     char botRow[3] = { (mg >= 2) ? '2' : 'X', (mg >= 4) ? '4' : 'X', (mg >= 6) ? '6' : 'X' };
-
     auto drawGateSlot = [&](float sx, float sy, char ch) {
         char buf[2] = { ch, 0 };
         bool locked = (ch == 'X');
@@ -1486,52 +1647,10 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     };
     for (int i = 0; i < 3; ++i) {
         drawGateSlot(gx + (10.0f + i * 26.0f) * s, gy + 4.0f * s,  topRow[i]);
-        drawGateSlot(gx + (10.0f + i * 26.0f) * s, gy + 32.0f * s, botRow[i]);
+        drawGateSlot(gx + (10.0f + i * 26.0f) * s, gy + 34.0f * s, botRow[i]);
     }
     DWORD nrCol = (g_telemetry.gear == -1) ? 0xFFFF4D4D : (g_telemetry.gear == 0 ? 0xFF33B8FF : 0xFF778090);
-    DrawSmoothText(dev, gx + 28.0f * s, gy + 18.0f * s, 0.50f * s, nrCol, (g_telemetry.gear == -1) ? "R" : "N/R");
-
-    // 9. Round Boost Gauge (sits left of the RPM circle)
-    if (g_cfg.turboEnabled) {
-        const float bR   = 34.0f * s;
-        const float bIn  = 26.5f * s;
-        const float bcx  = cx - rOuter - bR - 18.0f * s;
-        const float bcy  = cy + 28.0f * s;
-        DrawFilledCircle(dev, bcx, bcy, bR + 4.0f * s, 32, 0xCC0D1017);
-        DrawArcRing(dev, bcx, bcy, bIn, bR, 135.0f, 405.0f, 32, 0xAA232936);
-        float bn = std::clamp(g_telemetry.boostNorm, 0.0f, 1.0f);
-        DWORD bCol = (bn >= 0.78f) ? 0xFFFF3030 : (bn >= 0.45f ? 0xFFFFAA22 : 0xFF33B8FF);
-        if (g_telemetry.engineOn && bn > 0.01f) {
-            DrawArcRing(dev, bcx, bcy, bIn, bR, 135.0f, 135.0f + 270.0f * bn, 32, bCol);
-        }
-        char bBuf[16];
-        sprintf_s(bBuf, "%+.1f", g_telemetry.boostBar);
-        DrawSmoothText(dev, bcx - 16.0f * s, bcy - 10.0f * s, 0.54f * s, 0xFFFFFFFF, bBuf);
-        DrawSmoothText(dev, bcx - 14.0f * s, bcy + 8.0f * s,  0.40f * s, 0xFF9AA4B2, "BAR");
-    }
-
-    // 10. G-Force Pool-Ball Meter (weight transfer G-dot above the Boost dial)
-    {
-        const float gR  = 34.0f * s;
-        const float gcx = cx - rOuter - gR - 18.0f * s;
-        const float gcy = cy - 48.0f * s;
-        if (g_poolBallTex) {
-            DrawTexturedQuad(dev, g_poolBallTex, gcx - gR, gcy - gR, gR * 2.0f, gR * 2.0f, 0xFFFFFFFF);
-        } else {
-            DrawFilledCircle(dev, gcx, gcy, gR, 32, 0xCC0D1017);
-        }
-        // G-dot shifts opposite to acceleration (shows weight transfer)
-        float maxG = 1.4f;
-        float gxNorm = std::clamp(-g_telemetry.gLat / maxG, -1.0f, 1.0f);
-        float gyNorm = std::clamp( g_telemetry.gLon / maxG, -1.0f, 1.0f);
-        float gLen = sqrtf(gxNorm * gxNorm + gyNorm * gyNorm);
-        if (gLen > 0.90f) { gxNorm = gxNorm / gLen * 0.90f; gyNorm = gyNorm / gLen * 0.90f; }
-        float dotX = gcx + gxNorm * (gR - 6.0f * s);
-        float dotY = gcy + gyNorm * (gR - 6.0f * s);
-        DrawFilledCircle(dev, dotX, dotY, 6.0f * s, 16, 0xEEFF3B30);
-        DrawFilledCircle(dev, dotX - 1.5f * s, dotY - 1.5f * s, 2.2f * s, 12, 0xFFFFFFFF);
-        DrawSmoothText(dev, gcx - 8.0f * s, gcy + gR + 1.0f * s, 0.40f * s, 0xFF9AA4B2, "G");
-    }
+    DrawSmoothText(dev, gx + 28.0f * s, gy + 19.0f * s, 0.50f * s, nrCol, (g_telemetry.gear == -1) ? "R" : "N/R");
 
     sb->Apply();
     sb->Release();
@@ -1594,7 +1713,6 @@ static void PollWheel() {
         ? NormalizePedal(g_cfg.clutchAxis, g_cfg.invertClutch, g_cfg.clutchDeadzone, 1.0f)
         : 0.0f;
 
-    // Camera lock toggle (default F9)
     if (g_cfg.cameraLockToggleVK > 0) {
         bool camKeyDown = (GetAsyncKeyState(g_cfg.cameraLockToggleVK) & 0x8000) != 0;
         if (camKeyDown && !g_prevCamLockKey) {
@@ -1605,7 +1723,6 @@ static void PollWheel() {
     }
     g_telemetry.camLockActive = g_camLockActive;
 
-    // Cars-only filter: exclude helicopters, planes, boats, bikes, motorcycles, BMX, quads, trains
     void* veh = GTASA::FindPlayerVehicle();
     bool isCar = GTASA::IsSupportedCar(veh);
     if (veh != g_lastAnyVehPtr) {
@@ -1624,7 +1741,6 @@ static void PollWheel() {
     if (g_telemetry.inVehicle && g_cfg.btnCamera >= 0 && IsButtonJustPressed(g_cfg.btnCamera)) {
         keybd_event('V', 0, 0, 0);
         keybd_event('V', 0, KEYEVENTF_KEYUP, 0);
-        LogMsg("Camera button (%d) pressed -> sent 'V'", g_cfg.btnCamera);
     }
 
     if (g_cfg.logButtonEvents) {
@@ -1640,32 +1756,34 @@ static void PollWheel() {
         for (int i = 0; i < 32; ++i) {
             if (IsButtonDown(i)) pressed += std::to_string(i) + " ";
         }
-        LogMsg("X=%6ld Y=%6ld RZ=%6ld S1=%6ld | btns: %s| steer=%.2f thr=%.2f gas=%.2f brk=%.2f clu=%.2f gear=%d eng=%d spd=%.1f/%.0f",
+        LogMsg("X=%6ld Y=%6ld RZ=%6ld S1=%6ld | btns: %s| steer=%.2f thr=%.2f gas=%.2f brk=%.2f clu=%.2f gear=%d rpm=%.0f eng=%d spd=%.1f/%.0f",
                g_state.lX, g_state.lY, g_state.lRz, g_state.rglSlider[1],
                pressed.c_str(),
                g_telemetry.steer, g_telemetry.throttle, g_telemetry.appliedGas,
                g_telemetry.brake, g_telemetry.clutch, g_telemetry.gear,
-               g_telemetry.engineOn ? 1 : 0,
+               g_telemetry.rpmValue, g_telemetry.engineOn ? 1 : 0,
                g_telemetry.speedKmh, g_telemetry.gearMaxKmh);
     }
 }
 
 // ============================================================================
-// MinHook CPad Detours
+// MinHook Detours (CPad + CCamera::Process post-lock)
 // ============================================================================
-using UpdatePads_t = void    (__cdecl*)();
-using PadAxisFn_t  = int16_t (__thiscall*)(void* thisPtr);
-using PadBoolFn_t  = bool    (__thiscall*)(void* thisPtr);
+using UpdatePads_t    = void    (__cdecl*)();
+using PadAxisFn_t     = int16_t (__thiscall*)(void* thisPtr);
+using PadBoolFn_t     = bool    (__thiscall*)(void* thisPtr);
+using CameraProcess_t = void    (__thiscall*)(void* thisPtr);
 
-static UpdatePads_t orig_UpdatePads          = nullptr;
-static PadAxisFn_t  orig_GetSteeringLR       = nullptr;
-static PadAxisFn_t  orig_GetAccelerate       = nullptr;
-static PadAxisFn_t  orig_GetBrake            = nullptr;
-static PadAxisFn_t  orig_GetHandBrake        = nullptr;
-static PadAxisFn_t  orig_GetHorn             = nullptr;
-static PadBoolFn_t  orig_HornJustDown        = nullptr;
-static PadBoolFn_t  orig_GetExitVehicle      = nullptr;
-static PadBoolFn_t  orig_ExitVehicleJustDown = nullptr;
+static UpdatePads_t    orig_UpdatePads          = nullptr;
+static PadAxisFn_t     orig_GetSteeringLR       = nullptr;
+static PadAxisFn_t     orig_GetAccelerate       = nullptr;
+static PadAxisFn_t     orig_GetBrake            = nullptr;
+static PadAxisFn_t     orig_GetHandBrake        = nullptr;
+static PadAxisFn_t     orig_GetHorn             = nullptr;
+static PadBoolFn_t     orig_HornJustDown        = nullptr;
+static PadBoolFn_t     orig_GetExitVehicle      = nullptr;
+static PadBoolFn_t     orig_ExitVehicleJustDown = nullptr;
+static CameraProcess_t orig_CameraProcess       = nullptr;
 
 static void __cdecl Hook_UpdatePads() {
     orig_UpdatePads();
@@ -1675,7 +1793,7 @@ static void __cdecl Hook_UpdatePads() {
     if (pad0 && g_telemetry.deviceReady) {
         auto* sticks = reinterpret_cast<int16_t*>(pad0);
         void* rawVeh = GTASA::FindPlayerVehicle();
-        // On foot (not in any vehicle): block resting G27 pedals from walking CJ backward
+        // On foot: clean WASD movement (blocks resting +32767 G27 pedals)
         if (g_cfg.blockNativeJoystickAxes && !rawVeh && !GTASA::IsPausedOrInMenu()) {
             int16_t lx = 0, ly = 0;
             if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000))  lx -= 128;
@@ -1685,14 +1803,24 @@ static void __cdecl Hook_UpdatePads() {
             sticks[0] = lx;
             sticks[1] = ly;
         }
-        // Built-in Vice City camera lock for cars only
-        if (g_camLockActive && g_telemetry.inVehicle) {
-            sticks[2] = 0; // RightStickX
-            sticks[3] = 0; // RightStickY
-            sticks[4] = 0;
-            GTASA::RestoreCameraBehindVehicle();
+        // In car: zero ALL 4 analog stick axes (LX, LY, RX, RY) so gas/brake pedals
+        // NEVER feed into the camera! Only Q/E drive-by keys bypass camera lock.
+        if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
+            sticks[0] = 0;
+            sticks[1] = 0;
+            sticks[2] = 0;
+            sticks[3] = 0;
         }
     }
+}
+
+static void __fastcall Hook_CameraProcess(void* thisPtr, void* /*edx*/) {
+    if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
+        // Restore camera behind vehicle BEFORE and AFTER processing so neither mouse
+        // nor resting pedals nor movement keys can swing the camera angle.
+        GTASA::RestoreCameraBehindVehicle();
+    }
+    orig_CameraProcess(thisPtr);
 }
 
 static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
@@ -1719,12 +1847,8 @@ static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
     int16_t gameVal = orig_GetBrake(thisPtr);
     if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
         float brk = g_telemetry.appliedBrake;
-        if (g_telemetry.appliedGas < 0.0f) {
-            brk = std::max(brk, -g_telemetry.appliedGas);
-        }
-        if (g_cfg.gearboxEnabled) {
-            return static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
-        }
+        if (g_telemetry.appliedGas < 0.0f) brk = std::max(brk, -g_telemetry.appliedGas);
+        if (g_cfg.gearboxEnabled) return static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
         int16_t wheelVal = static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
         if (wheelVal >= gameVal) return wheelVal;
     }
@@ -1733,7 +1857,8 @@ static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
 
 static int16_t __fastcall Hook_GetHandBrake(void* thisPtr, void* /*edx*/) {
     int16_t gameVal = orig_GetHandBrake(thisPtr);
-    if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0() && IsButtonDown(g_cfg.btnHandbrake)) return 255;
+    if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0() &&
+        g_cfg.btnHandbrake >= 0 && IsButtonDown(g_cfg.btnHandbrake)) return 255;
     return gameVal;
 }
 static int16_t __fastcall Hook_GetHorn(void* thisPtr, void* /*edx*/) {
@@ -1783,6 +1908,7 @@ static void InstallHooks() {
     };
 
     addHook(GTASA::ADDR_UPDATE_PADS,       reinterpret_cast<LPVOID>(&Hook_UpdatePads),          reinterpret_cast<LPVOID*>(&orig_UpdatePads),         "CPad::UpdatePads");
+    addHook(GTASA::ADDR_CAM_PROCESS,       reinterpret_cast<LPVOID>(&Hook_CameraProcess),       reinterpret_cast<LPVOID*>(&orig_CameraProcess),      "CCamera::Process");
     addHook(GTASA::ADDR_STEER_LR,          reinterpret_cast<LPVOID>(&Hook_GetSteeringLR),       reinterpret_cast<LPVOID*>(&orig_GetSteeringLR),      "CPad::GetSteeringLeftRight");
     addHook(GTASA::ADDR_ACCEL,             reinterpret_cast<LPVOID>(&Hook_GetAccelerate),       reinterpret_cast<LPVOID*>(&orig_GetAccelerate),      "CPad::GetAccelerate");
     addHook(GTASA::ADDR_BRAKE,             reinterpret_cast<LPVOID>(&Hook_GetBrake),            reinterpret_cast<LPVOID*>(&orig_GetBrake),           "CPad::GetBrake");
@@ -1802,17 +1928,15 @@ static DWORD WINAPI InitThread(LPVOID hMod) {
     size_t slash = dir.find_last_of("\\/");
     if (slash != std::string::npos) dir = dir.substr(0, slash + 1);
 
+    g_baseDir = dir;
     g_iniPath = dir + "LogiWheelSA.ini";
     g_logPath = dir + "LogiWheelSA.log";
 
     LoadConfig();
-    LogMsg("=== LogiWheelSA (Cars-Only + CamLock + Ignition/Stall + ClutchKick) starting ===");
+    LogMsg("=== LogiWheelSA (Twin Analog Dials + Real RPM + Hard CamLock + SurfaceFFB) starting ===");
     LogMsg("INI: %s", g_iniPath.c_str());
 
-    if (!g_cfg.enabled) {
-        LogMsg("Disabled via INI.");
-        return 0;
-    }
+    if (!g_cfg.enabled) { LogMsg("Disabled via INI."); return 0; }
     if (!CheckGameVersion()) return 0;
     InstallHooks();
     return 0;
@@ -1826,7 +1950,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
-        if (g_fontTex) { g_fontTex->Release(); g_fontTex = nullptr; }
+        if (g_fontTex)     { g_fontTex->Release();     g_fontTex     = nullptr; }
         if (g_poolBallTex) { g_poolBallTex->Release(); g_poolBallTex = nullptr; }
         ReleaseFFB();
         if (g_wheel) { g_wheel->Unacquire(); g_wheel->Release(); g_wheel = nullptr; }

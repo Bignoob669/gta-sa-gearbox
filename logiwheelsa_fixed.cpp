@@ -835,7 +835,7 @@ static bool  g_engineOn       = false;
 static bool  g_engineStalled  = false;
 static float g_carGearCaps[7] = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
 
-static const float kGearTorque[7] = { 0.0f, 1.00f, 0.72f, 0.48f, 0.30f, 0.20f, 0.14f };
+static const float kGearTorque[7] = { 0.0f, 1.00f, 0.86f, 0.74f, 0.62f, 0.50f, 0.42f };
 static constexpr float kReverseTorque = 0.75f;
 
 // Realistic engine torque curve peaking across the midrange powerband
@@ -1239,7 +1239,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 float targetAccelScale = kGearTorque[g_currentGear] * rpmTq;
                 if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) targetAccelScale *= 0.50f;
                 if (g_telemetry.throttle > 0.1f && speedKmh > 6.0f && targetAccelScale < 0.85f) {
-                    float drag = 1.0f - (0.85f - targetAccelScale) * 0.0085f * (dt * 60.0f);
+                    float drag = 1.0f - (0.85f - targetAccelScale) * 0.0014f * (dt * 60.0f);
                     drag = std::clamp(drag, 0.97f, 1.0f);
                     velPtr[0] *= drag;
                     velPtr[1] *= drag;
@@ -1427,7 +1427,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         float vRatio = speedKmh / 200.0f;
         float v2 = vRatio * vRatio;
         // Quadratic aero drag gently resists high-speed travel & coast-down
-        float dragForce = 0.0028f * v2 * g_aeroDragMult * g_cfg.aeroDragScale * (dt * 60.0f);
+        float dragForce = 0.0011f * v2 * g_aeroDragMult * g_cfg.aeroDragScale * (dt * 60.0f);
         float dragMult = std::clamp(1.0f - dragForce, 0.985f, 1.0f);
         velPtr[0] *= dragMult;
         velPtr[1] *= dragMult;

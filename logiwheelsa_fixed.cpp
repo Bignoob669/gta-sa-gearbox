@@ -74,7 +74,8 @@ namespace GTASA {
 
     // CVehicle / CPhysical offsets (plugin-sdk verified for 1.0 US)
     static constexpr uintptr_t VEH_MATRIX_PTR         = 0x14;     // CMatrixLink* (right=+0x00, fwd=+0x10, pos=+0x30)
-    static constexpr uintptr_t VEH_MOVE_SPEED         = 0x44;     // CVector (float x, y, z)
+    static constexpr uintptr_t VEH_MOVE_SPEED         = 0x44;
+    static constexpr uintptr_t VEH_TURN_SPEED         = 0x50;     // CVector angular velocity     // CVector (float x, y, z)
     static constexpr uintptr_t VEH_STEER_ANGLE        = 0x494;    // float (radians; + = left, - = right)
     static constexpr uintptr_t VEH_GAS_PEDAL          = 0x49C;    // float (-1.0 reverse .. +1.0 forward)
     static constexpr uintptr_t VEH_BRAKE_PEDAL        = 0x4A0;    // float (0.0 .. 1.0)
@@ -275,7 +276,7 @@ struct Config {
     float hudRpmRadius                = 84.0f;
     float hudSpeedoRadius             = 56.0f;
     float hudSpeedoMaxKmh             = 240.0f;
-    int   hudLeftOffsetX              = 220;  // Right of GTA SA minimap
+    int   hudLeftOffsetX              = 315;  // Right of GTA SA minimap
     int   hudLeftOffsetBottom         = 24;
 
     int ffbTestHotkeyVK               = VK_F10;
@@ -430,7 +431,7 @@ static void LoadConfig() {
     g_cfg.hudRpmRadius          = ReadIniFloat("HUD", "RpmRadius", 84.0f);
     g_cfg.hudSpeedoRadius       = ReadIniFloat("HUD", "SpeedoRadius", 56.0f);
     g_cfg.hudSpeedoMaxKmh       = ReadIniFloat("HUD", "SpeedoMaxKmh", 240.0f);
-    g_cfg.hudLeftOffsetX        = ReadIniInt("HUD", "LeftOffsetX", 220);
+    g_cfg.hudLeftOffsetX        = ReadIniInt("HUD", "LeftOffsetX", 315);
     g_cfg.hudLeftOffsetBottom   = ReadIniInt("HUD", "LeftOffsetBottom", 24);
 
     g_cfg.ffbTestHotkeyVK       = ReadIniInt("Debug", "FFBTestHotkeyVK", VK_F10);
@@ -897,7 +898,15 @@ static void UpdateGearboxAndVehicle(void* veh) {
         else if (IsButtonDown(g_cfg.btnGear6))       desiredGear = 6;
         else if (IsButtonDown(g_cfg.btnGearReverse)) desiredGear = -1;
 
-        if (desiredGear > g_carMaxGears) desiredGear = g_carMaxGears;
+        if (desiredGear > g_carMaxGears) {
+            if (g_engineOn) {
+                g_engineOn = false;
+                g_engineStalled = true;
+                if (g_cfg.ffbEnabled) TriggerRumble(7500, 260);
+                LogMsg("Engine STALLED: shifted into gear %d (car only has %d gears).", desiredGear, g_carMaxGears);
+            }
+            desiredGear = 0;
+        }
 
         bool clutchAllows = !g_cfg.requireClutchForShift || (g_telemetry.clutch > g_cfg.clutchBitePoint);
         if (desiredGear != g_currentGear && (clutchAllows || desiredGear == 0)) {
@@ -1051,8 +1060,10 @@ static void UpdateGearboxAndVehicle(void* veh) {
         s_stallAccum = 0.0f;
     }
 
-    // Applied gas using real RPM torque curve
+    // Keep m_fGasPedal strong in higher gears so GTA SA's engine audio stays loud & alive!
+    // Apply gentler high-gear acceleration via subtle drag scaling instead of starving gas.
     float gas = g_telemetry.throttle;
+    static const float kAudioGasFloor[7] = { 0.0f, 1.00f, 0.96f, 0.90f, 0.85f, 0.80f, 0.76f };
     if (!g_engineOn || clutchPressed || limiterCut) {
         gas = 0.0f;
     } else if (g_cfg.gearboxEnabled) {
@@ -1061,15 +1072,78 @@ static void UpdateGearboxAndVehicle(void* veh) {
             if (g_cfg.neutralBlocksThrottle) gas = 0.0f;
         } else if (g_currentGear == -1) {
             if (speedKmh >= gearMax) { gas = 0.0f; hitLimit = true; }
-            else gas = -g_telemetry.throttle * kReverseTorque * rpmTq;
+            else gas = -g_telemetry.throttle * std::max(0.65f, kReverseTorque * rpmTq);
         } else if (g_currentGear >= 1 && g_currentGear <= 6) {
             if (speedKmh >= gearMax) { gas = 0.0f; hitLimit = true; }
             else {
-                float tq = kGearTorque[g_currentGear] * rpmTq;
-                if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) tq *= 0.45f;
-                gas = g_telemetry.throttle * tq;
+                float audioGas = g_telemetry.throttle * kAudioGasFloor[g_currentGear] * std::max(0.75f, rpmTq);
+                gas = std::clamp(audioGas, 0.0f, 1.0f);
+                // Smoothly scale real acceleration rate by gear ratio (without killing engine sound!)
+                float targetAccelScale = kGearTorque[g_currentGear] * rpmTq;
+                if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) targetAccelScale *= 0.50f;
+                if (g_telemetry.throttle > 0.1f && speedKmh > 6.0f && targetAccelScale < 0.85f) {
+                    float drag = 1.0f - (0.85f - targetAccelScale) * 0.0085f * (dt * 60.0f);
+                    drag = std::clamp(drag, 0.97f, 1.0f);
+                    velPtr[0] *= drag;
+                    velPtr[1] *= drag;
+                    vx = velPtr[0]; vy = velPtr[1];
+                }
             }
         }
+    }
+
+    // Organic flywheel-mismatch slip (when releasing clutch with engine RPM > wheel RPM)
+    // + progressive throttle oversteer on RWD/AWD cars so drifts initiate naturally.
+    static bool  s_wasClutchSlip = false;
+    static float s_peakFlyRpm    = 0.0f;
+    static float s_slipTimer     = 0.0f;
+    static float s_slipStrength  = 0.0f;
+    float wheelRatioRpm = (gearMax > 1.0f)
+        ? (idleNorm + std::clamp(speedKmh / gearMax, 0.0f, 1.04f) * (1.0f - idleNorm))
+        : idleNorm;
+
+    if (g_engineOn && g_cfg.clutchEnabled) {
+        if (clutchPressed) {
+            s_wasClutchSlip = true;
+            if (s_rpmNorm > s_peakFlyRpm) s_peakFlyRpm = s_rpmNorm;
+        } else if (s_wasClutchSlip && g_telemetry.clutch < g_cfg.clutchBitePoint * 0.75f) {
+            float rpmMismatch = s_peakFlyRpm - wheelRatioRpm;
+            if (g_currentGear >= 1 && g_currentGear <= 3 && g_telemetry.throttle > 0.30f && rpmMismatch > 0.14f) {
+                s_slipTimer = 0.28f;
+                s_slipStrength = std::clamp(rpmMismatch / 0.50f, 0.35f, 1.0f);
+                if (g_cfg.ffbEnabled) TriggerRumble(5200, 140);
+                LogMsg("FLYWHEEL SLIP: drive=%c gear=%d mismatch=%.2f", g_carDriveType, g_currentGear, rpmMismatch);
+            }
+            s_wasClutchSlip = false;
+            s_peakFlyRpm = 0.0f;
+        }
+    } else {
+        s_wasClutchSlip = false;
+        s_peakFlyRpm = 0.0f;
+    }
+
+    if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 3 && !clutchPressed) {
+        float steerDir = -g_telemetry.steer; // GTA SA turnZ: + = left, - = right
+        float yawBias = (g_carDriveType == 'R') ? 1.00f : (g_carDriveType == '4' ? 0.42f : 0.0f);
+        if (yawBias > 0.0f && fabsf(steerDir) > 0.15f && speedKmh > 12.0f) {
+            float yawAdd = 0.0f;
+            if (s_slipTimer > 0.0f) {
+                float fade = s_slipTimer / 0.28f;
+                s_slipTimer = std::max(0.0f, s_slipTimer - dt);
+                yawAdd += steerDir * yawBias * 0.032f * s_slipStrength * fade * (dt * 60.0f);
+            }
+            // Progressive high-RPM throttle oversteer (drift stays alive on gas)
+            if (g_telemetry.throttle > 0.55f && s_rpmNorm > 0.62f) {
+                float overDrive = (g_telemetry.throttle - 0.55f) / 0.45f * (s_rpmNorm - 0.62f) / 0.38f;
+                yawAdd += steerDir * yawBias * 0.011f * overDrive * (dt * 60.0f);
+            }
+            if (fabsf(yawAdd) > 0.0001f) {
+                float* turnZ = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 8);
+                *turnZ = std::clamp(*turnZ + yawAdd, -0.35f, 0.35f);
+            }
+        }
+    } else {
+        s_slipTimer = 0.0f;
     }
 
     // Live G-Force (projected onto car CMatrix forward/right axes)
@@ -1630,27 +1704,67 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     drawBar(lx + 24.0f * s, g_telemetry.brake,    0xFFFF4545, "B");
     drawBar(lx + 40.0f * s, g_telemetry.throttle, 0xFF3BE374, "T");
 
-    // Original H-shifter gate diagram right next to the pedal bars
+    // Circular arcade MT H-shifter gate (blank unavailable 4th/5th/6th legs dynamically!)
     const int mg = std::clamp(g_telemetry.maxGears, 1, 6);
-    const float gx = lx + 64.0f * s;
-    const float gy = ly + 20.0f * s;
-    DrawRect(dev, gx, gy, 84.0f * s, 54.0f * s, 0xCC0D1017);
-    DrawRect(dev, gx, gy, 84.0f * s, 2.0f * s, 0xFF33B8FF);
-    char topRow[3] = { '1', (mg >= 3) ? '3' : 'X', (mg >= 5) ? '5' : 'X' };
-    char botRow[3] = { (mg >= 2) ? '2' : 'X', (mg >= 4) ? '4' : 'X', (mg >= 6) ? '6' : 'X' };
-    auto drawGateSlot = [&](float sx, float sy, char ch) {
-        char buf[2] = { ch, 0 };
-        bool locked = (ch == 'X');
-        bool active = (!locked && g_telemetry.gear >= 1 && ch == static_cast<char>('0' + g_telemetry.gear));
-        DWORD col = locked ? 0xFF703333 : (active ? 0xFF3BE374 : 0xFFC0CAD8);
-        DrawSmoothText(dev, sx, sy, 0.56f * s, col, buf);
+    const float gRad = 46.0f * s;
+    const float gcx  = lx + 64.0f * s + gRad + 4.0f * s;
+    const float gcy  = ly + 46.0f * s;
+    DrawFilledCircle(dev, gcx, gcy, gRad, 40, 0xCC1E3078);
+    DrawArcRing(dev, gcx, gcy, gRad - 2.2f * s, gRad, 0.0f, 360.0f, 40, 0xCC90B4FF);
+
+    const float colX[3] = { gcx - 18.0f * s, gcx, gcx + 18.0f * s };
+    const float topY    = gcy - 18.0f * s;
+    const float botY    = gcy + 18.0f * s;
+    const float railW   = 2.6f * s;
+    const DWORD railCol = 0xFFFFFFFF;
+
+    // Crossbar connecting active columns
+    float barLeft  = colX[0];
+    float barRight = (mg >= 5) ? colX[2] : (mg >= 3 ? colX[1] : colX[0]);
+    DrawThickLine(dev, barLeft, gcy, barRight, gcy, railW, railCol);
+
+    // Draw vertical rail legs ONLY for gears that actually exist on this car!
+    if (mg >= 1) DrawThickLine(dev, colX[0], topY, colX[0], gcy,  railW, railCol);
+    if (mg >= 2) DrawThickLine(dev, colX[0], gcy,  colX[0], botY, railW, railCol);
+    if (mg >= 3) DrawThickLine(dev, colX[1], topY, colX[1], gcy,  railW, railCol);
+    if (mg >= 4) DrawThickLine(dev, colX[1], gcy,  colX[1], botY, railW, railCol);
+    if (mg >= 5) DrawThickLine(dev, colX[2], topY, colX[2], gcy,  railW, railCol);
+    if (mg >= 6) DrawThickLine(dev, colX[2], gcy,  colX[2], botY, railW, railCol);
+
+    // Center MT badge
+    DrawFilledCircle(dev, gcx, gcy, 9.0f * s, 20, 0xCC2C49A8);
+    DrawSmoothText(dev, gcx - 7.5f * s, gcy - 6.0f * s, 0.34f * s, 0xFFE6EEFF, "MT");
+
+    // Gear number labels (blank completely if car doesn't have that gear!)
+    auto drawGearLbl = [&](float sx, float sy, int gNum, const char* txt) {
+        bool active = (g_telemetry.gear == gNum);
+        DWORD col = active ? 0xFFFF7A90 : 0xFFFFFFFF;
+        DrawSmoothText(dev, sx - 5.0f * s, sy - 8.0f * s, 0.46f * s, col, txt);
     };
-    for (int i = 0; i < 3; ++i) {
-        drawGateSlot(gx + (10.0f + i * 26.0f) * s, gy + 4.0f * s,  topRow[i]);
-        drawGateSlot(gx + (10.0f + i * 26.0f) * s, gy + 34.0f * s, botRow[i]);
+    if (mg >= 1) drawGearLbl(colX[0], topY - 12.0f * s, 1, "1");
+    if (mg >= 2) drawGearLbl(colX[0], botY + 11.0f * s, 2, "2");
+    if (mg >= 3) drawGearLbl(colX[1], topY - 12.0f * s, 3, "3");
+    if (mg >= 4) drawGearLbl(colX[1], botY + 11.0f * s, 4, "4");
+    if (mg >= 5) drawGearLbl(colX[2], topY - 12.0f * s, 5, "5");
+    if (mg >= 6) drawGearLbl(colX[2], botY + 11.0f * s, 6, "6");
+
+    // Glowing white/pink shift knob dot showing active gear position
+    float knobX = gcx, knobY = gcy;
+    if      (g_telemetry.gear == 1)  { knobX = colX[0]; knobY = topY; }
+    else if (g_telemetry.gear == 2)  { knobX = colX[0]; knobY = botY; }
+    else if (g_telemetry.gear == 3)  { knobX = colX[1]; knobY = topY; }
+    else if (g_telemetry.gear == 4)  { knobX = colX[1]; knobY = botY; }
+    else if (g_telemetry.gear == 5)  { knobX = colX[2]; knobY = topY; }
+    else if (g_telemetry.gear == 6)  { knobX = colX[2]; knobY = botY; }
+    else if (g_telemetry.gear == -1) { knobX = colX[2]; knobY = botY; }
+    if (g_telemetry.gear != 0) {
+        DWORD glowCol = (g_telemetry.gear == -1) ? 0x99FF3838 : 0x88FF7A90;
+        DrawFilledCircle(dev, knobX, knobY, 10.5f * s, 20, glowCol);
+        DrawFilledCircle(dev, knobX, knobY, 7.2f * s,  18, 0xFFFFFFFF);
+        if (g_telemetry.gear == -1) {
+            DrawSmoothText(dev, knobX - 4.5f * s, knobY - 6.0f * s, 0.36f * s, 0xFFFF2B2B, "R");
+        }
     }
-    DWORD nrCol = (g_telemetry.gear == -1) ? 0xFFFF4D4D : (g_telemetry.gear == 0 ? 0xFF33B8FF : 0xFF778090);
-    DrawSmoothText(dev, gx + 28.0f * s, gy + 19.0f * s, 0.50f * s, nrCol, (g_telemetry.gear == -1) ? "R" : "N/R");
 
     sb->Apply();
     sb->Release();

@@ -90,7 +90,7 @@ namespace GTASA {
     static constexpr uintptr_t HANDLING_SUSP_FORCE    = 0xAC;     // float fSuspensionForceLevel
     static constexpr uintptr_t HANDLING_SUSP_DAMP     = 0xB0;     // float fSuspensionDampingLevel
     static constexpr uintptr_t HANDLING_MONETARY_VAL  = 0xD8;     // uint32_t nMonetaryValue (handling.cfg)
-    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData
+    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x2C;     // cTransmission inside tHandlingData (0x2C+0x48=0x74)
     static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x48;     // char 'F', 'R', '4'
     static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x49;     // char 'P', 'D', 'E'
     static constexpr uintptr_t TRANS_NUM_GEARS        = 0x4A;     // uint8_t (1..6)
@@ -1252,7 +1252,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
     // Apply gentler high-gear acceleration via subtle drag scaling instead of starving gas.
     float gas = g_telemetry.throttle;
     static const float kAudioGasFloor[7] = { 0.0f, 1.00f, 0.96f, 0.90f, 0.85f, 0.80f, 0.76f };
-    if (!g_engineOn || clutchPressed || limiterCut) {
+    if (!g_engineOn || clutchPressed) {
         gas = 0.0f;
     } else if (g_cfg.gearboxEnabled) {
         float rpmTq = EngineTorqueCurve(s_rpmNorm);
@@ -1278,6 +1278,10 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 }
             }
         }
+    }
+    // Gentler rev-limiter fuel cut (avoids violent 11 Hz 0->1 suspension flop)
+    if (limiterCut && gas > 0.25f) {
+        gas *= 0.25f;
     }
 
     // Over-rev downshift engine-lock drag (e.g. dropping 4 -> 3 past gear cap).
@@ -1329,21 +1333,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         *turnY = std::clamp(*turnY + cosf(tSec * 19.0f) * 0.0016f * valNorm * (dt * 60.0f), -0.35f, 0.35f);
     }
 
-    // Weight transfer & suspension pitch/roll response (scaled by handling suspension stiffness/damping)
-    if (speedKmh > 6.0f && fabsf(vz) < 0.12f) {
-        float suspFlex = std::clamp(1.3f / std::max(0.5f, g_carSuspForce), 0.35f, 1.6f);
-        float dampFactor = std::clamp(g_carSuspDamp * 2.5f, 0.15f, 0.90f);
-        float* turnX = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 0); // pitch
-        float* turnY = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 4); // roll
-        float pitchPush = std::clamp(-s_gLonSm * 0.0022f * suspFlex, -0.006f, 0.006f);
-        float rollPush  = std::clamp( s_gLatSm * 0.0012f * suspFlex, -0.0025f, 0.0025f);
-        *turnX = std::clamp(*turnX + pitchPush * (dt * 60.0f), -0.30f, 0.30f);
-        *turnY = std::clamp(*turnY + rollPush  * (dt * 60.0f), -0.30f, 0.30f);
-        // Gentle spring-damper settle so body never oscillates wildly
-        float settle = std::clamp(1.0f - 0.015f * dampFactor * (dt * 60.0f), 0.95f, 1.0f);
-        *turnX *= settle;
-        *turnY *= settle;
-    }
+    // Native GTA SA suspension handles body pitch & roll directly (no artificial turnX/turnY push that can flip cars).
 
     // Turbo boost simulation (works on every car)
     static float s_boostNorm = 0.0f;
@@ -1362,6 +1352,15 @@ static void UpdateGearboxAndVehicle(void* veh) {
     } else {
         s_boostNorm *= std::max(0.0f, 1.0f - 6.0f * dt);
     }
+    static float s_gasSm = 0.0f;
+    if (!g_engineOn || clutchPressed || g_currentGear == 0) {
+        s_gasSm = 0.0f;
+    } else if (gas > s_gasSm) {
+        s_gasSm += (gas - s_gasSm) * std::clamp(dt * 12.0f, 0.0f, 1.0f);
+    } else {
+        s_gasSm += (gas - s_gasSm) * std::clamp(dt * 18.0f, 0.0f, 1.0f);
+    }
+    gas = s_gasSm;
     g_telemetry.boostNorm = std::clamp(s_boostNorm, 0.0f, 1.0f);
     g_telemetry.boostBar = g_engineOn
         ? (-0.4f * (1.0f - g_telemetry.boostNorm) + maxBar * g_telemetry.boostNorm)
@@ -1374,8 +1373,27 @@ static void UpdateGearboxAndVehicle(void* veh) {
         float eb = (s_rpmNorm - 0.35f) / 0.65f * g_cfg.engineBraking;
         brkOut = std::clamp(brkOut + eb, 0.0f, 1.0f);
     }
-    if (g_cfg.gearboxEnabled && g_currentGear != -1 && speedKmh < 3.0f) {
-        brkOut = 0.0f;
+    // Signed forward speed check so holding brake in Neutral/1st-6th NEVER engages GTA SA's reverse!
+    float fwdSpeedKmh = speedKmh;
+    {
+        uintptr_t matPtrB = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_MATRIX_PTR);
+        if (matPtrB && matPtrB > 0x10000) {
+            float fx = *reinterpret_cast<float*>(matPtrB + 0x10);
+            float fy = *reinterpret_cast<float*>(matPtrB + 0x14);
+            fwdSpeedKmh = (vx * fx + vy * fy) * 180.0f;
+        }
+    }
+    if (g_cfg.gearboxEnabled && g_currentGear != -1) {
+        if (fwdSpeedKmh <= 1.0f) {
+            // Stopped or rolling backward: block GTA SA reverse & hold car smoothly with real brake damping
+            brkOut = 0.0f;
+            if (g_telemetry.brake > 0.05f) {
+                float holdDamp = std::clamp(1.0f - 0.28f * g_telemetry.brake * (dt * 60.0f), 0.65f, 1.0f);
+                velPtr[0] *= holdDamp;
+                velPtr[1] *= holdDamp;
+                vx = velPtr[0]; vy = velPtr[1];
+            }
+        }
     }
 
     // --- Brake Heat, Thermal Fade & Melting ---
@@ -1451,27 +1469,27 @@ static void UpdateGearboxAndVehicle(void* veh) {
         float tl = g_origTractLoss;
         float tb = g_origTractBias; // higher = more front grip, less rear grip
 
-        // 1) High-RPM / downshift over-rev rear load (RWD strongest, AWD mild, FWD fronts slip slightly)
+        // 1) Progressive high-RPM / downshift over-rev rear load (calm enough for clean 1->2 pulls)
         if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 6 && !clutchPressed && speedKmh > 14.0f) {
             float effRpm = std::max(s_rpmNorm, std::clamp(rawWheelRatio, 0.0f, 1.25f));
-            if (effRpm > 0.80f) {
-                float over = std::clamp((effRpm - 0.80f) / 0.25f, 0.0f, 1.0f);
+            if (effRpm > 0.86f) {
+                float over = std::clamp((effRpm - 0.86f) / 0.24f, 0.0f, 1.0f);
                 if (g_carDriveType == 'R') {
-                    tl -= 0.16f * over;
-                    tb += 0.07f * over; // shift relative grip forward -> rear steps out naturally
+                    tl -= 0.09f * over;
+                    tb += 0.035f * over; // progressive rear lightness without snapping out in 2nd
                 } else if (g_carDriveType == '4') {
-                    tl -= 0.08f * over;
-                    tb += 0.03f * over;
+                    tl -= 0.04f * over;
+                    tb += 0.015f * over;
                 } else if (g_carDriveType == 'F') {
-                    tl -= 0.10f * over;
-                    tb -= 0.04f * over; // front tires scrub wide under power
+                    tl -= 0.05f * over;
+                    tb -= 0.02f * over;
                 }
             }
         }
 
-        // 2) Longitudinal weight transfer (braking loads fronts, lightens rears)
+        // 2) Longitudinal weight transfer (subtle so lifting for 1->2 shifts doesn't unload rear)
         if (speedKmh > 15.0f) {
-            tb += std::clamp(-s_gLonSm * 0.035f, -0.025f, 0.045f);
+            tb += std::clamp(-s_gLonSm * 0.020f, -0.015f, 0.025f);
         }
 
         // 3) Aero downforce increases real tire grip proportionally to v^2
@@ -1485,9 +1503,23 @@ static void UpdateGearboxAndVehicle(void* veh) {
             tb += std::clamp((fDF - rDF) * 0.05f, -0.06f, 0.04f);
         }
 
-        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_MULT) = std::clamp(tm, 0.45f, 3.0f);
-        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_LOSS) = std::clamp(tl, 0.35f, 1.5f);
-        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_BIAS) = std::clamp(tb, 0.30f, 0.70f);
+        // Smooth handling transitions so grip never snaps abruptly across shifts or RPM thresholds
+        static uintptr_t s_smoothHandlingPtr = 0;
+        static float s_tmSm = 1.0f, s_tlSm = 0.8f, s_tbSm = 0.5f;
+        if (s_smoothHandlingPtr != g_lastHandlingPtr) {
+            s_smoothHandlingPtr = g_lastHandlingPtr;
+            s_tmSm = g_origTractMult;
+            s_tlSm = g_origTractLoss;
+            s_tbSm = g_origTractBias;
+        }
+        float alpha = std::clamp(dt * 8.0f, 0.0f, 1.0f);
+        s_tmSm += (std::clamp(tm, 0.45f, 3.0f) - s_tmSm) * alpha;
+        s_tlSm += (std::clamp(tl, 0.35f, 1.5f) - s_tlSm) * alpha;
+        s_tbSm += (std::clamp(tb, 0.30f, 0.70f) - s_tbSm) * alpha;
+
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_MULT) = s_tmSm;
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_LOSS) = s_tlSm;
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_BIAS) = s_tbSm;
     }
 
     g_telemetry.engineOn      = g_engineOn;
@@ -1507,7 +1539,15 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.aeroParts     = g_aeroPartCount;
 
     if (g_cfg.directVehicleWrite) {
-        float steerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad;
+        // Speed-sensitive steering lock + smooth rate limit so rapid G27 snaps at speed
+        // don't throw the suspension violently from side to side like hydraulics 4+6.
+        float speedLock = 1.0f / (1.0f + powf(std::max(0.0f, speedKmh) / 95.0f, 1.35f));
+        speedLock = std::clamp(speedLock, 0.30f, 1.0f);
+        float targetSteerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad * speedLock;
+        static float s_steerRadSm = 0.0f;
+        float steerRate = (speedKmh > 30.0f) ? 9.5f : 14.0f;
+        s_steerRadSm += (targetSteerRad - s_steerRadSm) * std::clamp(dt * steerRate, 0.0f, 1.0f);
+        float steerRad = s_steerRadSm;
         *reinterpret_cast<float*>(v + GTASA::VEH_STEER_ANGLE) = steerRad;
         *reinterpret_cast<float*>(v + GTASA::VEH_GAS_PEDAL)   = gas;
         *reinterpret_cast<float*>(v + GTASA::VEH_BRAKE_PEDAL) = brkOut;

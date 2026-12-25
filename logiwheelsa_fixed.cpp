@@ -83,6 +83,9 @@ namespace GTASA {
     static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;    // tHandlingData*
     static constexpr uintptr_t VEH_SUBCLASS           = 0x594;    // uint32_t m_nVehicleSubClass (0=Auto, 1=MonsterTruck)
     static constexpr uintptr_t HANDLING_MASS          = 0x04;     // float m_fMass inside tHandlingData
+    static constexpr uintptr_t HANDLING_TRACT_MULT    = 0x28;     // float fTractionMultiplier
+    static constexpr uintptr_t HANDLING_TRACT_LOSS    = 0xA4;     // float fTractionLoss
+    static constexpr uintptr_t HANDLING_TRACT_BIAS    = 0xA8;     // float fTractionBias (higher = more front grip)
     static constexpr uintptr_t HANDLING_BRAKE_BIAS    = 0x98;     // float fBrakeBias (0=rear .. 1=front)
     static constexpr uintptr_t HANDLING_SUSP_FORCE    = 0xAC;     // float fSuspensionForceLevel
     static constexpr uintptr_t HANDLING_SUSP_DAMP     = 0xB0;     // float fSuspensionDampingLevel
@@ -853,6 +856,21 @@ static uint32_t g_carValue     = 20000;
 static float g_carBrakeBias    = 0.55f;
 static float g_carSuspForce    = 1.2f;
 static float g_carSuspDamp     = 0.12f;
+static uintptr_t g_lastHandlingPtr = 0;
+static bool  g_hasOrigTract    = false;
+static float g_origTractMult   = 0.70f;
+static float g_origTractLoss   = 0.80f;
+static float g_origTractBias   = 0.50f;
+
+static void RestoreOriginalTraction() {
+    if (g_hasOrigTract && g_lastHandlingPtr > 0x10000) {
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_MULT) = g_origTractMult;
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_LOSS) = g_origTractLoss;
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_BIAS) = g_origTractBias;
+    }
+    g_hasOrigTract = false;
+    g_lastHandlingPtr = 0;
+}
 static float g_aeroFrontDF     = 0.0f;
 static float g_aeroRearDF      = 0.0f;
 static float g_aeroDragMult    = 1.0f;
@@ -863,6 +881,7 @@ static uint32_t g_lastAeroSig  = 0;
 
 static void RefreshVehicleHandling(void* veh) {
     if (!veh) {
+        RestoreOriginalTraction();
         g_lastVehPtr = nullptr;
         g_carMaxGears = 6;
         g_carDriveType = 'R';
@@ -872,6 +891,7 @@ static void RefreshVehicleHandling(void* veh) {
         return;
     }
     if (veh == g_lastVehPtr) return;
+    RestoreOriginalTraction();
     g_lastVehPtr = veh;
 
     g_engineOn = !g_cfg.requireIgnition;
@@ -893,6 +913,17 @@ static void RefreshVehicleHandling(void* veh) {
     uintptr_t handling = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_HANDLING_PTR);
     if (!handling || handling < 0x10000) return;
 
+    // Cache stock traction values before any live modulation
+    float tm = *reinterpret_cast<float*>(handling + GTASA::HANDLING_TRACT_MULT);
+    float tl = *reinterpret_cast<float*>(handling + GTASA::HANDLING_TRACT_LOSS);
+    float tb = *reinterpret_cast<float*>(handling + GTASA::HANDLING_TRACT_BIAS);
+    if (tm >= 0.2f && tm <= 3.0f && tl >= 0.2f && tl <= 3.0f && tb >= 0.1f && tb <= 0.9f) {
+        g_lastHandlingPtr = handling;
+        g_origTractMult   = tm;
+        g_origTractLoss   = tl;
+        g_origTractBias   = tb;
+        g_hasOrigTract    = true;
+    }
     float mass = *reinterpret_cast<float*>(handling + GTASA::HANDLING_MASS);
     if (mass >= 300.0f && mass <= 60000.0f) g_carMassKg = mass;
     float bBias = *reinterpret_cast<float*>(handling + GTASA::HANDLING_BRAKE_BIAS);
@@ -1249,43 +1280,15 @@ static void UpdateGearboxAndVehicle(void* veh) {
         }
     }
 
-    // Controlled high-RPM / redzone rear slide (e.g. downshifting 4 -> 3 into red zone).
-    // Capped yaw rate so the tail breaks loose smoothly until RPM drops back to normal — no runaway spin.
-    if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 6 && !clutchPressed && gearMax > 1.0f && speedKmh > 18.0f) {
-        float rawWheelRatio = speedKmh / gearMax; // > 1.0 when downshifted past gear limit
-        float effRpm = std::max(s_rpmNorm, std::clamp(rawWheelRatio, 0.0f, 1.25f));
-        float yawBias = (g_carDriveType == 'R') ? 1.00f : (g_carDriveType == '4' ? 0.45f : 0.0f);
-
-        if (yawBias > 0.0f && effRpm > 0.80f) {
-            float slideIntensity = std::clamp((effRpm - 0.80f) / 0.25f, 0.0f, 1.0f);
-            float spdScale = std::clamp((speedKmh - 18.0f) / 42.0f, 0.35f, 1.0f);
-            float steerDir = -g_telemetry.steer; // GTA SA turnZ: + = left, - = right
-            float* turnZ = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 8);
-            const float maxDriftYaw = 0.14f;
-
-            // Follow steering input; if nearly straight on an over-rev downshift, break loose gently
-            float dirFactor = steerDir;
-            if (fabsf(steerDir) <= 0.10f && rawWheelRatio > 0.98f) {
-                dirFactor = (*turnZ >= 0.0f) ? 0.20f : -0.20f;
-            }
-
-            // Only push yaw up to maxDriftYaw in the requested direction (never pile into an endless spin)
-            bool pushingHarder = (dirFactor > 0.0f && *turnZ < maxDriftYaw) ||
-                                 (dirFactor < 0.0f && *turnZ > -maxDriftYaw);
-            if (fabsf(dirFactor) > 0.05f && pushingHarder) {
-                float yawAdd = dirFactor * yawBias * 0.0085f * slideIntensity * spdScale * (dt * 60.0f);
-                *turnZ = std::clamp(*turnZ + yawAdd, -maxDriftYaw, maxDriftYaw);
-            }
-
-            // Downshift engine-lock drag when wheel speed exceeds current gear cap
-            if (rawWheelRatio > 1.00f) {
-                float overDrag = std::clamp(1.0f - 0.008f * (rawWheelRatio - 1.00f) * (dt * 60.0f), 0.96f, 1.0f);
-                velPtr[0] *= overDrag;
-                velPtr[1] *= overDrag;
-                vx = velPtr[0]; vy = velPtr[1];
-                if (g_cfg.ffbEnabled) TriggerRumble(4200, 90);
-            }
-        }
+    // Over-rev downshift engine-lock drag (e.g. dropping 4 -> 3 past gear cap).
+    // NO scripted yaw nudge! Slides now come purely from native tire-traction modulation below.
+    float rawWheelRatio = (gearMax > 1.0f) ? (speedKmh / gearMax) : 0.0f;
+    if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 6 && !clutchPressed && gearMax > 1.0f && rawWheelRatio > 1.00f) {
+        float overDrag = std::clamp(1.0f - 0.008f * (rawWheelRatio - 1.00f) * (dt * 60.0f), 0.96f, 1.0f);
+        velPtr[0] *= overDrag;
+        velPtr[1] *= overDrag;
+        vx = velPtr[0]; vy = velPtr[1];
+        if (g_cfg.ffbEnabled) TriggerRumble(4200, 90);
     }
 
     // Live G-Force (projected onto car CMatrix forward/right axes)
@@ -1438,14 +1441,53 @@ static void UpdateGearboxAndVehicle(void* veh) {
             if (fabsf(vz) < 0.12f) {
                 velPtr[2] -= 0.0045f * v2 * totalDF * (dt * 60.0f);
             }
-            // Rear wing plants the tail in fast corners (damps excessive yaw spin)
-            float rearPlant = g_aeroRearDF * g_cfg.aeroDownforceScale;
-            if (rearPlant > 0.01f && speedKmh > 65.0f) {
-                float* turnZ = reinterpret_cast<float*>(v + GTASA::VEH_TURN_SPEED + 8);
-                float stab = std::clamp(1.0f - 0.018f * v2 * rearPlant * (dt * 60.0f), 0.92f, 1.0f);
-                *turnZ *= stab;
+            // Rear wing stability is now applied natively via fTractionBias/fTractionMultiplier below.
+        }
+    }
+
+    // --- Native Tire-Traction Modulation (NO scripted yaw pushes) ---
+    if (g_hasOrigTract && g_lastHandlingPtr > 0x10000) {
+        float tm = g_origTractMult;
+        float tl = g_origTractLoss;
+        float tb = g_origTractBias; // higher = more front grip, less rear grip
+
+        // 1) High-RPM / downshift over-rev rear load (RWD strongest, AWD mild, FWD fronts slip slightly)
+        if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 6 && !clutchPressed && speedKmh > 14.0f) {
+            float effRpm = std::max(s_rpmNorm, std::clamp(rawWheelRatio, 0.0f, 1.25f));
+            if (effRpm > 0.80f) {
+                float over = std::clamp((effRpm - 0.80f) / 0.25f, 0.0f, 1.0f);
+                if (g_carDriveType == 'R') {
+                    tl -= 0.16f * over;
+                    tb += 0.07f * over; // shift relative grip forward -> rear steps out naturally
+                } else if (g_carDriveType == '4') {
+                    tl -= 0.08f * over;
+                    tb += 0.03f * over;
+                } else if (g_carDriveType == 'F') {
+                    tl -= 0.10f * over;
+                    tb -= 0.04f * over; // front tires scrub wide under power
+                }
             }
         }
+
+        // 2) Longitudinal weight transfer (braking loads fronts, lightens rears)
+        if (speedKmh > 15.0f) {
+            tb += std::clamp(-s_gLonSm * 0.035f, -0.025f, 0.045f);
+        }
+
+        // 3) Aero downforce increases real tire grip proportionally to v^2
+        if (g_cfg.aeroEnabled && speedKmh > 40.0f) {
+            float vR = speedKmh / 200.0f;
+            float v2 = vR * vR;
+            float fDF = g_aeroFrontDF * g_cfg.aeroDownforceScale * v2;
+            float rDF = g_aeroRearDF  * g_cfg.aeroDownforceScale * v2;
+            tm += std::clamp((fDF + rDF) * 0.14f, 0.0f, 0.22f);
+            // More rear wing plants rear axle natively (shifts balance rearward)
+            tb += std::clamp((fDF - rDF) * 0.05f, -0.06f, 0.04f);
+        }
+
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_MULT) = std::clamp(tm, 0.45f, 3.0f);
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_LOSS) = std::clamp(tl, 0.35f, 1.5f);
+        *reinterpret_cast<float*>(g_lastHandlingPtr + GTASA::HANDLING_TRACT_BIAS) = std::clamp(tb, 0.30f, 0.70f);
     }
 
     g_telemetry.engineOn      = g_engineOn;
@@ -2361,6 +2403,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         DisableThreadLibraryCalls(hModule);
         CreateThread(nullptr, 0, InitThread, hModule, 0, nullptr);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        RestoreOriginalTraction();
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
         if (g_fontTex)     { g_fontTex->Release();     g_fontTex     = nullptr; }

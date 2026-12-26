@@ -1114,21 +1114,25 @@ static void UpdateGearboxAndVehicle(void* veh) {
     float vx = velPtr[0], vy = velPtr[1], vz = velPtr[2];
     float speedKmh = sqrtf(vx * vx + vy * vy + vz * vz) * 180.0f;
 
-    // Mass-scaled momentum drop on sharp bumps (prevents feeling like hitting paper)
+    // Mass-scaled momentum drop on sharp bumps (cooldown prevents runaway braking loop)
     static float s_prevSpdDropCheck = 0.0f;
     static bool  s_hasPrevSpdCheck  = false;
-    if (s_hasPrevSpdCheck && g_cfg.pedImpactDrag > 0.01f && speedKmh > 12.0f) {
+    static DWORD s_lastImpactDragMs = 0;
+    float rawSpeedKmh = speedKmh;
+    if (s_hasPrevSpdCheck && g_cfg.pedImpactDrag > 0.01f && speedKmh > 12.0f &&
+        g_telemetry.brake < 0.05f && (now - s_lastImpactDragMs > 150)) {
         float dSpd = s_prevSpdDropCheck - speedKmh;
-        if (dSpd > 2.2f && dSpd < 18.0f) {
+        if (dSpd > 3.5f && dSpd < 18.0f && dt < 0.05f) {
             float massFactor = std::clamp(1500.0f / g_carMassKg, 0.35f, 1.8f);
             float damp = std::clamp(1.0f - 0.035f * massFactor * g_cfg.pedImpactDrag, 0.85f, 0.995f);
             velPtr[0] *= damp;
             velPtr[1] *= damp;
             vx = velPtr[0]; vy = velPtr[1];
             speedKmh = sqrtf(vx * vx + vy * vy + vz * vz) * 180.0f;
+            s_lastImpactDragMs = now;
         }
     }
-    s_prevSpdDropCheck = speedKmh;
+    s_prevSpdDropCheck = rawSpeedKmh;
     s_hasPrevSpdCheck = true;
     g_telemetry.speedKmh = speedKmh;
 
@@ -2352,8 +2356,10 @@ static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
 
 static int16_t __fastcall Hook_GetHandBrake(void* thisPtr, void* /*edx*/) {
     int16_t gameVal = orig_GetHandBrake(thisPtr);
-    if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0() &&
-        g_cfg.btnHandbrake >= 0 && IsButtonDown(g_cfg.btnHandbrake)) return 255;
+    if (g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
+        if (g_cfg.btnHandbrake >= 0 && IsButtonDown(g_cfg.btnHandbrake)) return 255;
+        return ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0) ? 255 : 0;
+    }
     return gameVal;
 }
 static int16_t __fastcall Hook_GetHorn(void* thisPtr, void* /*edx*/) {

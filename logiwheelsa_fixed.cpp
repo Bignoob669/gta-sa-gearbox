@@ -2,19 +2,11 @@
 // LogiWheelSA - GTA SA 1.0 US Steering Wheel ASI Mod (Logitech G27 / DirectInput)
 // ============================================================================
 // Build: GitHub Actions (Bignoob669/gta-sa-gearbox), Release Win32
-// Features:
-//   - Cars-only filter (CVehicle::m_nVehicleSubClass 0x594: Auto & Monster Truck)
-//   - Hard Vice City camera lock (blocks LX/LY/RX/RY in cars; Q/E drive-by exception)
-//   - Engine ignition (G27 Button 4 -> rgbButtons[3], or optional 'G' VK=71) & stalling
-//   - Real RPM simulation (wheel-coupled in gear, flywheel inertia free-rev, slip zone,
-//     RPM torque curve, rev-limiter fuel-cut bounce, engine braking; clutch-kick removed)
-//   - Handling-driven gear counts, gear speeds, drivetrain type & mass (0x384)
-//   - Split HUD:
-//       * Bottom-right: Big analog RPM needle dial + smaller analog KM/H needle dial
-//                       + round Boost gauge + Pool-ball G-force meter (optional gforce.bmp)
-//       * Bottom-left (next to minimap): Original H-shifter gate + C/B/T vertical bars
-//   - Handbrake on Spacebar only (Handbrake=NONE on wheel)
-//   - Mass-scaled bump momentum loss + G27-safe mild Surface/Terrain FFB rattle
+// Fixes applied:
+//   - Fixed cTransmission offsets (HANDLING_TRANS_BASE=0x30, NUM_GEARS=0x44, DRIVE=0x46, ENG=0x47)
+//   - Added DirectInput all-zero glitch guard (prevents X=0 Y=0 RZ=0 spike)
+//   - Fixed 3rd/4th gear ~70 km/h wall drag scaling
+//   - Simplified brakes into 1 unified heat/fade/melt value (g_brakeTempC)
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -60,7 +52,6 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_EXIT_VEH          = 0x5400D0; // __thiscall bool(void*)
     static constexpr uintptr_t ADDR_EXIT_VEH_JUSTDOWN = 0x540120; // __thiscall bool(void*)
 
-    // Camera (plugin-sdk / gta-reversed verified for 1.0 US)
     static constexpr uintptr_t ADDR_THE_CAMERA        = 0xB6F028; // CCamera TheCamera
     static constexpr uintptr_t ADDR_CAM_RESTORE       = 0x50B930; // CCamera::Restore() __thiscall
     static constexpr uintptr_t ADDR_CAM_PROCESS       = 0x52B730; // CCamera::Process() __thiscall
@@ -72,28 +63,27 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_USER_PAUSED       = 0xB7CB49;
     static constexpr uintptr_t ADDR_MENU_ACTIVE       = 0xBA67A4;
 
-    // CVehicle / CPhysical offsets (plugin-sdk verified for 1.0 US)
-    static constexpr uintptr_t VEH_MATRIX_PTR         = 0x14;     // CMatrixLink* (right=+0x00, fwd=+0x10, pos=+0x30)
+    static constexpr uintptr_t VEH_MATRIX_PTR         = 0x14;
     static constexpr uintptr_t VEH_MOVE_SPEED         = 0x44;
-    static constexpr uintptr_t VEH_TURN_SPEED         = 0x50;     // CVector angular velocity     // CVector (float x, y, z)
-    static constexpr uintptr_t VEH_STEER_ANGLE        = 0x494;    // float (radians; + = left, - = right)
-    static constexpr uintptr_t VEH_GAS_PEDAL          = 0x49C;    // float (-1.0 reverse .. +1.0 forward)
-    static constexpr uintptr_t VEH_BRAKE_PEDAL        = 0x4A0;    // float (0.0 .. 1.0)
-    static constexpr uintptr_t VEH_UPGRADES           = 0x43A;    // int16_t m_anUpgrades[15] (plugin-sdk verified)
-    static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;    // tHandlingData*
-    static constexpr uintptr_t VEH_SUBCLASS           = 0x594;    // uint32_t m_nVehicleSubClass (0=Auto, 1=MonsterTruck)
-    static constexpr uintptr_t HANDLING_MASS          = 0x04;     // float m_fMass inside tHandlingData
-    static constexpr uintptr_t HANDLING_TRACT_MULT    = 0x28;     // float fTractionMultiplier
-    static constexpr uintptr_t HANDLING_TRACT_LOSS    = 0xA4;     // float fTractionLoss
-    static constexpr uintptr_t HANDLING_TRACT_BIAS    = 0xA8;     // float fTractionBias (higher = more front grip)
-    static constexpr uintptr_t HANDLING_BRAKE_BIAS    = 0x98;     // float fBrakeBias (0=rear .. 1=front)
-    static constexpr uintptr_t HANDLING_SUSP_FORCE    = 0xAC;     // float fSuspensionForceLevel
-    static constexpr uintptr_t HANDLING_SUSP_DAMP     = 0xB0;     // float fSuspensionDampingLevel
-    static constexpr uintptr_t HANDLING_MONETARY_VAL  = 0xD8;     // uint32_t nMonetaryValue (handling.cfg)
-    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x2C;     // cTransmission inside tHandlingData (0x2C+0x48=0x74)
-    static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x48;     // char 'F', 'R', '4'
-    static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x49;     // char 'P', 'D', 'E'
-    static constexpr uintptr_t TRANS_NUM_GEARS        = 0x4A;     // uint8_t (1..6)
+    static constexpr uintptr_t VEH_TURN_SPEED         = 0x50;
+    static constexpr uintptr_t VEH_STEER_ANGLE        = 0x494;
+    static constexpr uintptr_t VEH_GAS_PEDAL          = 0x49C;
+    static constexpr uintptr_t VEH_BRAKE_PEDAL        = 0x4A0;
+    static constexpr uintptr_t VEH_UPGRADES           = 0x43A;
+    static constexpr uintptr_t VEH_HANDLING_PTR       = 0x384;
+    static constexpr uintptr_t VEH_SUBCLASS           = 0x594;
+    static constexpr uintptr_t HANDLING_MASS          = 0x04;
+    static constexpr uintptr_t HANDLING_TRACT_MULT    = 0x28;
+    static constexpr uintptr_t HANDLING_TRACT_LOSS    = 0xA4;
+    static constexpr uintptr_t HANDLING_TRACT_BIAS    = 0xA8;
+    static constexpr uintptr_t HANDLING_BRAKE_BIAS    = 0x98;
+    static constexpr uintptr_t HANDLING_SUSP_FORCE    = 0xAC;
+    static constexpr uintptr_t HANDLING_SUSP_DAMP     = 0xB0;
+    static constexpr uintptr_t HANDLING_MONETARY_VAL  = 0xD8;
+    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData (1.0 US)
+    static constexpr uintptr_t TRANS_NUM_GEARS        = 0x44;     // uint8_t (1..6) at +0x74
+    static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x46;     // char 'F', 'R', '4' at +0x76
+    static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x47;     // char 'P', 'D', 'E' at +0x77
 
     static constexpr uint32_t VEHICLE_AUTOMOBILE      = 0;
     static constexpr uint32_t VEHICLE_MTRUCK          = 1;
@@ -156,37 +146,37 @@ namespace GTASA {
 // ============================================================================
 struct WheelTelemetry {
     bool  deviceReady;
-    bool  inVehicle;    // True ONLY inside a supported car
+    bool  inVehicle;
     bool  engineOn;
     bool  engineStalled;
     bool  camLockActive;
-    char  driveType;    // 'R', '4', 'F'
+    char  driveType;
     float carMassKg;
-    float steer;        // -1.0 (left) .. +1.0 (right)
-    float throttle;     //  0.0 ..  1.0 (raw pedal)
-    float appliedGas;   // -1.0 ..  1.0 (after gearbox / RPM curve / ignition)
-    float brake;        //  0.0 ..  1.0 (raw pedal)
-    float appliedBrake; //  0.0 ..  1.0 (softened + engine brake + anti-reverse)
-    float clutch;       //  0.0 ..  1.0
-    int   gear;         // -1 = R, 0 = N, 1..6 = forward gears
-    int   maxGears;     // 1..6 from vehicle handling data
+    float steer;
+    float throttle;
+    float appliedGas;
+    float brake;
+    float appliedBrake;
+    float clutch;
+    int   gear;
+    int   maxGears;
     float speedKmh;
     float gearMaxKmh;
-    float rpmNorm;      // 0.0 .. 1.0 real simulated RPM
-    float rpmValue;     // 0 .. 8000 RPM
+    float rpmNorm;
+    float rpmValue;
     bool  hitLimiter;
     bool  ffbTestActive;
-    float gLat;         // Lateral G
-    float gLon;         // Longitudinal G
-    float boostBar;     // Live turbo pressure (-0.4 vac .. +MaxBoostBar)
-    float boostNorm;    // 0.0 .. 1.0 gauge sweep
-    float brakeTempC;       // Average/peak rotor temperature (35 .. 900 C)
-    float brakeHeatNorm;    // 0.0 .. 1.0 peak heat bar
-    float wheelTempNorm[4]; // Per-wheel heat (0=FL, 1=FR, 2=RL, 3=RR)
-    bool  brakesMelting;    // True when >= melt temp
-    float aeroDownforce;// Installed aero downforce coeff (0.0 .. ~1.5)
-    float aeroDrag;     // Installed aero drag multiplier (1.0 = stock)
-    int   aeroParts;    // Number of detected aero tuning parts
+    float gLat;
+    float gLon;
+    float boostBar;
+    float boostNorm;
+    float brakeTempC;
+    float brakeHeatNorm;
+    float wheelTempNorm[4]; // Mirrored from unified brakeHeatNorm
+    bool  brakesMelting;
+    float aeroDownforce;
+    float aeroDrag;
+    int   aeroParts;
 };
 
 static WheelTelemetry g_telemetry = {};
@@ -230,7 +220,6 @@ struct Config {
     float       clutchDeadzone        = 0.05f;
     float       clutchBitePoint       = 0.35f;
 
-    // Handbrake on Spacebar only by default (-1 = NONE on wheel)
     int btnHandbrake                  = -1;
     int btnHorn                       = -1;
     int btnFireNitro                  = 2;
@@ -244,7 +233,7 @@ struct Config {
     bool  requireClutchForShift       = true;
     bool  blockNativeJoystickAxes     = true;
     bool  lockCarCamera               = true;
-    int   cameraLockToggleVK          = VK_F9; // 120
+    int   cameraLockToggleVK          = VK_F9;
     int   btnGear1                    = 8;
     int   btnGear2                    = 9;
     int   btnGear3                    = 10;
@@ -255,37 +244,32 @@ struct Config {
     float gearMaxKmh[7]               = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
     float reverseMaxKmh               = 35.0f;
 
-    // Engine ignition, stalling & real RPM simulation
     bool  requireIgnition             = true;
-    int   btnIgnition                 = 3;    // Button 4 in Logitech G27 Profiler (0-based = 3)
-    int   ignitionKeyVK               = 0;    // Optional keyboard VK (71 = 'G')
+    int   btnIgnition                 = 3;
+    int   ignitionKeyVK               = 0;
     bool  requireNeutralOrClutchStart = true;
     bool  enableStalling              = true;
     float stallSpeedKmh               = 4.0f;
     float idleRpm                     = 880.0f;
     float redlineRpm                  = 8000.0f;
     float engineBraking               = 0.14f;
-    float pedImpactDrag               = 1.0f; // Mass-scaled bump drag multiplier
+    float pedImpactDrag               = 1.0f;
 
-    // Turbo Boost Gauge
     bool  turboEnabled                = true;
     float turboMaxBar                 = 1.2f;
     float turboSpoolRpm               = 0.36f;
     float turboBoostPower             = 0.20f;
 
-    // Brake Heat, Fade & Melting
     bool  brakeHeatEnabled            = true;
     float brakeHeatRate               = 1.35f;
     float brakeCoolRate               = 1.00f;
     float brakeFadeTempC              = 420.0f;
     float brakeMeltTempC              = 700.0f;
 
-    // Component-Based Aerodynamics (reads CVehicle::m_anUpgrades[15])
     bool  aeroEnabled                 = true;
     float aeroDragScale               = 1.00f;
     float aeroDownforceScale          = 1.00f;
 
-    // Force Feedback
     bool  ffbEnabled                  = true;
     bool  exclusiveMode               = true;
     int   ffbStrength                 = 100;
@@ -293,9 +277,8 @@ struct Config {
     int   ffbCenteringSpeedGain       = 45;
     int   ffbDamper                   = 15;
     int   ffbOnFootCentering          = 20;
-    int   ffbSurface                  = 28;   // Mild G27-safe terrain/bump rattle (0..60 capped)
+    int   ffbSurface                  = 28;
 
-    // HUD layout (split: dials bottom-right, minimap shifter+bars bottom-left)
     bool  hudEnabled                  = true;
     int   hudOffsetRight              = 24;
     int   hudOffsetBottom             = 24;
@@ -303,7 +286,7 @@ struct Config {
     float hudRpmRadius                = 84.0f;
     float hudSpeedoRadius             = 56.0f;
     float hudSpeedoMaxKmh             = 240.0f;
-    int   hudLeftOffsetX              = 315;  // Right of GTA SA minimap
+    int   hudLeftOffsetX              = 315;
     int   hudLeftOffsetBottom         = 24;
 
     int ffbTestHotkeyVK               = VK_F10;
@@ -673,7 +656,7 @@ static bool IsButtonJustPressed(int idx) {
 }
 
 // ============================================================================
-// FFB Update (Dynamic Impact + Cornering Pull + Safe Mild Surface Rattle)
+// FFB Update
 // ============================================================================
 static void SetConstantForce(LONG mag) {
     if (!g_fxConstant) return;
@@ -771,7 +754,6 @@ static void UpdateFFB(bool inCar, float speedKmh) {
                 float dvMag = sqrtf(dvx * dvx + dvy * dvy + dvz * dvz) * 180.0f;
                 float dSpeed = s_prevSpeedKmh - speedKmh;
 
-                // Heavy impact / wall / lamp-smash jolt
                 if (dvMag > 8.0f || dSpeed > 7.0f) {
                     float impact = std::min(1.0f, std::max(dvMag, dSpeed) / 35.0f);
                     float sign = (dvx * vy - dvy * vx >= 0.0f) ? 1.0f : -1.0f;
@@ -783,13 +765,11 @@ static void UpdateFFB(bool inCar, float speedKmh) {
                         s_lastRumbleMs = now;
                     }
                 }
-                // Lighter bump (pedestrian hit / curb / dirt hop) -> mild thud
                 else if (dSpeed > 2.2f && speedKmh > 6.0f && now - s_lastRumbleMs > 140) {
                     float thud = std::clamp(dSpeed / 8.0f, 0.25f, 0.85f);
                     TriggerRumble(static_cast<DWORD>(thud * 4200.0f * strengthScale), 110);
                     s_lastRumbleMs = now;
                 }
-                // G27-safe mild surface/terrain rattle driven by vertical suspension chatter
                 else if (surfCap > 0.01f && speedKmh > 4.0f) {
                     float bumpZ = fabsf(dvz) * 180.0f;
                     if (bumpZ > 0.65f && now - s_lastRumbleMs > 90) {
@@ -826,7 +806,6 @@ static void UpdateFFB(bool inCar, float speedKmh) {
 
 // ============================================================================
 // Safe Manual Gearbox, Ignition/Stalling & Real RPM Simulation
-// (NO unsafe writes to m_nCurrentGear 0x4B4!)
 // ============================================================================
 static int   g_currentGear    = 0;
 static int   g_carMaxGears    = 6;
@@ -841,17 +820,15 @@ static float g_carGearCaps[7] = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 25
 static const float kGearTorque[7] = { 0.0f, 1.00f, 0.86f, 0.74f, 0.62f, 0.50f, 0.42f };
 static constexpr float kReverseTorque = 0.75f;
 
-// Realistic engine torque curve peaking across the midrange powerband
 static float EngineTorqueCurve(float rpmNorm) {
     if (rpmNorm < 0.12f) return 0.45f;
-    if (rpmNorm < 0.58f) return 0.55f + (rpmNorm - 0.12f) / 0.46f * 0.45f; // builds to 1.00
-    if (rpmNorm < 0.82f) return 1.00f;                                      // peak powerband
-    return std::max(0.60f, 1.00f - (rpmNorm - 0.82f) / 0.18f * 0.35f);     // tapers near redline
+    if (rpmNorm < 0.58f) return 0.55f + (rpmNorm - 0.12f) / 0.46f * 0.45f;
+    if (rpmNorm < 0.82f) return 1.00f;
+    return std::max(0.60f, 1.00f - (rpmNorm - 0.82f) / 0.18f * 0.35f);
 }
 
-// Brake thermal state & component-based aero state (per current vehicle)
+// Unified single-value brake thermal state
 static float g_brakeTempC      = 35.0f;
-static float g_wheelTempC[4]   = { 35.0f, 35.0f, 35.0f, 35.0f }; // FL, FR, RL, RR
 static uint32_t g_carValue     = 20000;
 static float g_carBrakeBias    = 0.55f;
 static float g_carSuspForce    = 1.2f;
@@ -871,6 +848,7 @@ static void RestoreOriginalTraction() {
     g_hasOrigTract = false;
     g_lastHandlingPtr = 0;
 }
+
 static float g_aeroFrontDF     = 0.0f;
 static float g_aeroRearDF      = 0.0f;
 static float g_aeroDragMult    = 1.0f;
@@ -900,7 +878,6 @@ static void RefreshVehicleHandling(void* veh) {
     g_carDriveType = 'R';
     g_carMassKg = 1500.0f;
     g_brakeTempC = 35.0f;
-    for (int w = 0; w < 4; ++w) g_wheelTempC[w] = 35.0f;
     g_carValue = 20000;
     g_carBrakeBias = 0.55f;
     g_carSuspForce = 1.2f;
@@ -913,7 +890,6 @@ static void RefreshVehicleHandling(void* veh) {
     uintptr_t handling = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_HANDLING_PTR);
     if (!handling || handling < 0x10000) return;
 
-    // Cache stock traction values before any live modulation
     float tm = *reinterpret_cast<float*>(handling + GTASA::HANDLING_TRACT_MULT);
     float tl = *reinterpret_cast<float*>(handling + GTASA::HANDLING_TRACT_LOSS);
     float tb = *reinterpret_cast<float*>(handling + GTASA::HANDLING_TRACT_BIAS);
@@ -991,7 +967,6 @@ static void RefreshVehicleAero(void* veh, bool forceScan) {
         if (id < 1000 || id > 1193) continue;
         sig = (sig ^ static_cast<uint32_t>(id + i * 31)) * 16777619u;
 
-        // Rear Spoilers / Wings (open.mp verified GTA SA component IDs)
         switch (id) {
             case 1015: case 1023: case 1049: case 1058:
             case 1138: case 1147: case 1162: case 1164:
@@ -1002,19 +977,16 @@ static void RefreshVehicleAero(void* veh, bool forceScan) {
             case 1139: case 1146: case 1158: case 1163:
                 rearDF += 0.26f; dragAdd += 0.04f; ++spoilers;
                 break;
-            // Front Bumpers / Splitters (Wheel Arch Angels)
             case 1152: case 1153: case 1155: case 1157:
             case 1160: case 1165: case 1166: case 1169:
             case 1170: case 1171: case 1172: case 1173:
                 frontDF += 0.22f; dragAdd += 0.03f; ++frontBump; coolAdd += 0.12f;
                 break;
-            // Rear Bumpers / Diffusers (Wheel Arch Angels)
             case 1140: case 1141: case 1148: case 1149:
             case 1150: case 1151: case 1154: case 1156:
             case 1159: case 1161: case 1167: case 1168:
                 rearDF += 0.14f; dragAdd -= 0.02f; ++rearDiff;
                 break;
-            // Side Skirts (underbody seal / ground effect)
             case 1007: case 1017: case 1026: case 1027:
             case 1030: case 1031: case 1036: case 1039:
             case 1040: case 1041: case 1047: case 1048:
@@ -1024,14 +996,12 @@ static void RefreshVehicleAero(void* veh, bool forceScan) {
             case 1094: case 1095:
                 frontDF += 0.03f; rearDF += 0.04f; dragAdd -= 0.008f; ++skirts;
                 break;
-            // Roof Scoops / Vents (cooling + slight aero drag)
             case 1006: case 1032: case 1033: case 1035:
             case 1038: case 1053: case 1054: case 1055:
             case 1061: case 1067: case 1068: case 1088:
             case 1091:
                 dragAdd += 0.03f; coolAdd += 0.18f; ++vents;
                 break;
-            // Convertible / Soft-top roof (extra drag)
             case 1103: case 1131:
                 dragAdd += 0.10f; ++softTop;
                 break;
@@ -1073,7 +1043,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         return;
     }
 
-    // Read H-shifter gear
     if (g_cfg.gearboxEnabled) {
         int desiredGear = 0;
         if      (IsButtonDown(g_cfg.btnGear1))       desiredGear = 1;
@@ -1114,7 +1083,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
     float vx = velPtr[0], vy = velPtr[1], vz = velPtr[2];
     float speedKmh = sqrtf(vx * vx + vy * vy + vz * vz) * 180.0f;
 
-    // Mass-scaled momentum drop on sharp bumps (cooldown prevents runaway braking loop)
     static float s_prevSpdDropCheck = 0.0f;
     static bool  s_hasPrevSpdCheck  = false;
     static DWORD s_lastImpactDragMs = 0;
@@ -1138,7 +1106,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
 
     bool clutchPressed = g_cfg.clutchEnabled && (g_telemetry.clutch > g_cfg.clutchBitePoint);
 
-    // Engine ignition (G27 Profiler Button 4 = 3, or optional keyboard VK)
     static bool s_prevIgnKey = false;
     bool ignKeyPressed = false;
     if (g_cfg.ignitionKeyVK > 0) {
@@ -1164,7 +1131,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         }
     }
 
-    // Current gear speed cap
     float gearMax = 0.0f;
     if (g_currentGear == -1) {
         gearMax = (g_carGearCaps[0] > 5.0f) ? g_carGearCaps[0] : g_cfg.reverseMaxKmh;
@@ -1172,9 +1138,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         gearMax = g_carGearCaps[g_currentGear];
     }
 
-    // ------------------------------------------------------------------------
-    // REAL RPM SIMULATION (wheel-coupled + flywheel inertia + slip zone)
-    // ------------------------------------------------------------------------
     static float s_rpmNorm = 0.11f;
     static float s_limiterTimer = 0.0f;
     const float idleNorm = std::clamp(g_cfg.idleRpm / std::max(3000.0f, g_cfg.redlineRpm), 0.08f, 0.20f);
@@ -1183,14 +1146,11 @@ static void UpdateGearboxAndVehicle(void* veh) {
     if (!g_engineOn) {
         s_rpmNorm = std::max(0.0f, s_rpmNorm - 1.8f * dt);
     } else {
-        // Free-rev target (driven purely by throttle)
         float freeTarget = idleNorm + g_telemetry.throttle * (1.0f - idleNorm);
-        // Wheel-coupled target (locked to vehicle speed / gear ratio)
         float wheelTarget = (gearMax > 1.0f)
             ? (idleNorm + std::clamp(speedKmh / gearMax, 0.0f, 1.04f) * (1.0f - idleNorm))
             : idleNorm;
 
-        // Compute coupling factor: 0.0 = decoupled (Neutral / full clutch), 1.0 = locked
         float coupling = 1.0f;
         if (g_currentGear == 0) {
             coupling = 0.0f;
@@ -1198,23 +1158,20 @@ static void UpdateGearboxAndVehicle(void* veh) {
             if (g_telemetry.clutch >= g_cfg.clutchBitePoint) {
                 coupling = 0.0f;
             } else if (g_telemetry.clutch > g_cfg.clutchDeadzone) {
-                // Smooth slip zone between deadzone and bite point
                 coupling = 1.0f - (g_telemetry.clutch - g_cfg.clutchDeadzone) /
                                   std::max(0.05f, g_cfg.clutchBitePoint - g_cfg.clutchDeadzone);
             }
         }
 
         clutchCoupling = coupling;
-        // Blend decoupled engine speed (flywheel inertia) with wheel-coupled speed
         float targetRpm = freeTarget * (1.0f - coupling) + wheelTarget * coupling;
-        float upRate   = (coupling < 0.5f) ? 4.2f : 7.5f;   // Free-rev climbs with flywheel inertia
-        float downRate = (coupling < 0.5f) ? 2.6f : 6.0f;   // Natural flywheel fall-off on lift
+        float upRate   = (coupling < 0.5f) ? 4.2f : 7.5f;
+        float downRate = (coupling < 0.5f) ? 2.6f : 6.0f;
         float rate = (targetRpm > s_rpmNorm) ? upRate : downRate;
         s_rpmNorm += (targetRpm - s_rpmNorm) * std::clamp(rate * dt, 0.0f, 1.0f);
     }
     s_rpmNorm = std::clamp(s_rpmNorm, 0.0f, 1.0f);
 
-    // Rev limiter fuel-cut bounce above 97% RPM
     bool hitLimit = false;
     bool limiterCut = false;
     if (g_engineOn && s_rpmNorm >= 0.97f && g_telemetry.throttle > 0.1f) {
@@ -1231,7 +1188,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.rpmNorm  = s_rpmNorm;
     g_telemetry.rpmValue = s_rpmNorm * g_cfg.redlineRpm;
 
-    // Stall check
     static float s_stallAccum = 0.0f;
     if (g_engineOn && g_cfg.enableStalling && g_cfg.gearboxEnabled && g_currentGear != 0 && !clutchPressed) {
         bool launchStall = (speedKmh < g_cfg.stallSpeedKmh && g_telemetry.throttle < 0.22f && s_rpmNorm < (idleNorm + 0.06f));
@@ -1252,8 +1208,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         s_stallAccum = 0.0f;
     }
 
-    // Keep m_fGasPedal strong in higher gears so GTA SA's engine audio stays loud & alive!
-    // Apply gentler high-gear acceleration via subtle drag scaling instead of starving gas.
     float gas = g_telemetry.throttle;
     static const float kAudioGasFloor[7] = { 0.0f, 1.00f, 0.96f, 0.90f, 0.85f, 0.80f, 0.76f };
     if (!g_engineOn || clutchPressed) {
@@ -1270,12 +1224,11 @@ static void UpdateGearboxAndVehicle(void* veh) {
             else {
                 float audioGas = g_telemetry.throttle * kAudioGasFloor[g_currentGear] * std::max(0.75f, rpmTq);
                 gas = std::clamp(audioGas, 0.0f, 1.0f);
-                // Smoothly scale real acceleration rate by gear ratio (without killing engine sound!)
-                float targetAccelScale = kGearTorque[g_currentGear] * rpmTq;
-                if (g_currentGear >= 3 && gearMax > 1.0f && speedKmh < gearMax * 0.35f) targetAccelScale *= 0.50f;
-                if (g_telemetry.throttle > 0.1f && speedKmh > 6.0f && targetAccelScale < 0.85f) {
-                    float drag = 1.0f - (0.85f - targetAccelScale) * 0.0014f * (dt * 60.0f);
-                    drag = std::clamp(drag, 0.97f, 1.0f);
+                // Smoothly scale real acceleration rate by gear ratio without stalling 3rd/4th
+                float targetAccelScale = std::max(0.82f, kGearTorque[g_currentGear] * rpmTq);
+                if (g_telemetry.throttle > 0.1f && speedKmh > 6.0f && targetAccelScale < 0.90f) {
+                    float drag = 1.0f - (0.90f - targetAccelScale) * 0.0005f * (dt * 60.0f);
+                    drag = std::clamp(drag, 0.992f, 1.0f);
                     velPtr[0] *= drag;
                     velPtr[1] *= drag;
                     vx = velPtr[0]; vy = velPtr[1];
@@ -1283,13 +1236,10 @@ static void UpdateGearboxAndVehicle(void* veh) {
             }
         }
     }
-    // Gentler rev-limiter fuel cut (avoids violent 11 Hz 0->1 suspension flop)
     if (limiterCut && gas > 0.25f) {
         gas *= 0.25f;
     }
 
-    // Over-rev downshift engine-lock drag (e.g. dropping 4 -> 3 past gear cap).
-    // NO scripted yaw nudge! Slides now come purely from native tire-traction modulation below.
     float rawWheelRatio = (gearMax > 1.0f) ? (speedKmh / gearMax) : 0.0f;
     if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 6 && !clutchPressed && gearMax > 1.0f && rawWheelRatio > 1.00f) {
         float overDrag = std::clamp(1.0f - 0.008f * (rawWheelRatio - 1.00f) * (dt * 60.0f), 0.96f, 1.0f);
@@ -1299,7 +1249,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         if (g_cfg.ffbEnabled) TriggerRumble(4200, 90);
     }
 
-    // Live G-Force (projected onto car CMatrix forward/right axes)
     static bool  s_hasPrevG = false;
     static float s_prevGVx  = 0.0f, s_prevGVy = 0.0f, s_prevGVz = 0.0f;
     static float s_gLatSm   = 0.0f, s_gLonSm  = 0.0f;
@@ -1326,7 +1275,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.gLat = s_gLatSm;
     g_telemetry.gLon = s_gLonSm;
 
-    // Idle engine shake on high-value cars (nMonetaryValue from handling.cfg)
     if (g_engineOn && speedKmh < 3.0f && s_rpmNorm < 0.28f && g_carValue >= 35000) {
         float valNorm = std::clamp((static_cast<float>(g_carValue) - 35000.0f) / 115000.0f, 0.2f, 1.0f);
         float tSec = static_cast<float>(GetTickCount() % 100000) * 0.001f;
@@ -1337,9 +1285,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         *turnY = std::clamp(*turnY + cosf(tSec * 19.0f) * 0.0016f * valNorm * (dt * 60.0f), -0.35f, 0.35f);
     }
 
-    // Native GTA SA suspension handles body pitch & roll directly (no artificial turnX/turnY push that can flip cars).
-
-    // Turbo boost simulation (works on every car)
     static float s_boostNorm = 0.0f;
     float maxBar = std::max(0.2f, g_cfg.turboMaxBar);
     float targetBoost = 0.0f;
@@ -1358,7 +1303,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
     }
     static float s_gasSm = 0.0f;
     if (!g_engineOn || clutchPressed || g_currentGear == 0) {
-        s_gasSm = 0.0f;
+        s_gasSm = (g_engineOn && speedKmh > 1.5f) ? 0.005f : 0.0f;
     } else if (gas > s_gasSm) {
         s_gasSm += (gas - s_gasSm) * std::clamp(dt * 12.0f, 0.0f, 1.0f);
     } else {
@@ -1370,14 +1315,12 @@ static void UpdateGearboxAndVehicle(void* veh) {
         ? (-0.4f * (1.0f - g_telemetry.boostNorm) + maxBar * g_telemetry.boostNorm)
         : 0.0f;
 
-    // Realistic softer brake + engine braking + anti-reverse at stop
     float brkOut = std::clamp(g_telemetry.brake * g_cfg.brakeStrength, 0.0f, 1.0f);
     if (g_engineOn && !clutchPressed && g_currentGear >= 1 && g_telemetry.throttle < 0.05f &&
         speedKmh > 10.0f && s_rpmNorm > 0.35f) {
         float eb = (s_rpmNorm - 0.35f) / 0.65f * g_cfg.engineBraking;
         brkOut = std::clamp(brkOut + eb, 0.0f, 1.0f);
     }
-    // Signed forward speed check so holding brake in Neutral/1st-6th NEVER engages GTA SA's reverse!
     float fwdSpeedKmh = speedKmh;
     {
         uintptr_t matPtrB = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_MATRIX_PTR);
@@ -1389,7 +1332,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
     }
     if (g_cfg.gearboxEnabled && g_currentGear != -1) {
         if (fwdSpeedKmh <= 1.0f) {
-            // Stopped or rolling backward: block GTA SA reverse & hold car smoothly with real brake damping
             brkOut = 0.0f;
             if (g_telemetry.brake > 0.05f) {
                 float holdDamp = std::clamp(1.0f - 0.28f * g_telemetry.brake * (dt * 60.0f), 0.65f, 1.0f);
@@ -1400,30 +1342,15 @@ static void UpdateGearboxAndVehicle(void* veh) {
         }
     }
 
-    // --- Brake Heat, Thermal Fade & Melting ---
+    // --- Unified Single-Value Brake Heat, Thermal Fade & Melting ---
     bool brakesMelting = false;
     if (g_cfg.brakeHeatEnabled) {
         const float ambientC = 35.0f;
         float massScale = std::clamp(g_carMassKg / 1500.0f, 0.6f, 2.4f);
-        // Friction energy scales with braking pressure * speed * mass
         float heatIn = g_telemetry.brake * (speedKmh / 100.0f) * massScale * 185.0f * g_cfg.brakeHeatRate * dt;
-        // Airflow cooling scales with speed + aero cooling ducts/vents
         float coolCoeff = (0.045f + (speedKmh / 180.0f) * 0.12f) * g_aeroCoolBonus * g_cfg.brakeCoolRate;
         float coolOut = (g_brakeTempC - ambientC) * coolCoeff * dt;
         g_brakeTempC = std::clamp(g_brakeTempC + heatIn - coolOut, ambientC, 900.0f);
-        // Per-wheel rotor heat split (front bias + slight lateral load transfer)
-        float fShare = std::clamp(g_carBrakeBias * 1.45f, 0.65f, 1.25f);
-        float rShare = std::clamp((1.0f - g_carBrakeBias) * 1.45f, 0.45f, 1.15f);
-        float latL   = std::clamp(1.0f + g_telemetry.gLat * 0.25f, 0.75f, 1.30f);
-        float latR   = std::clamp(1.0f - g_telemetry.gLat * 0.25f, 0.75f, 1.30f);
-        float shares[4] = { fShare * latL, fShare * latR, rShare * latL, rShare * latR };
-        float peakT = ambientC;
-        for (int w = 0; w < 4; ++w) {
-            float wCool = (g_wheelTempC[w] - ambientC) * coolCoeff * dt;
-            g_wheelTempC[w] = std::clamp(g_wheelTempC[w] + heatIn * shares[w] - wCool, ambientC, 900.0f);
-            if (g_wheelTempC[w] > peakT) peakT = g_wheelTempC[w];
-        }
-        g_brakeTempC = peakT;
 
         float fadeStart = std::max(200.0f, g_cfg.brakeFadeTempC);
         float meltTemp  = std::max(fadeStart + 100.0f, g_cfg.brakeMeltTempC);
@@ -1431,56 +1358,46 @@ static void UpdateGearboxAndVehicle(void* veh) {
         if (g_brakeTempC >= meltTemp) {
             brakesMelting = true;
             float over = std::clamp((g_brakeTempC - meltTemp) / 200.0f, 0.0f, 1.0f);
-            biteMult = 0.42f - 0.17f * over; // Severely glazed/boiled brakes (42% -> 25%)
+            biteMult = 0.42f - 0.17f * over;
             if (g_telemetry.brake > 0.2f && speedKmh > 25.0f && g_cfg.ffbEnabled) {
                 TriggerRumble(4200, 90);
             }
         } else if (g_brakeTempC > fadeStart) {
             float t = (g_brakeTempC - fadeStart) / (meltTemp - fadeStart);
-            biteMult = 1.0f - 0.58f * t; // Progressive fade (100% -> 42%)
+            biteMult = 1.0f - 0.58f * t;
         }
         if (g_telemetry.brake > 0.01f) {
             brkOut *= biteMult;
         }
     } else {
         g_brakeTempC = 35.0f;
-        for (int w = 0; w < 4; ++w) g_wheelTempC[w] = 35.0f;
     }
 
-    // --- Component-Based Aerodynamics (quadratic v^2 drag, downforce & yaw stability) ---
     if (g_cfg.aeroEnabled && speedKmh > 30.0f) {
         float vRatio = speedKmh / 200.0f;
         float v2 = vRatio * vRatio;
-        // Quadratic aero drag gently resists high-speed travel & coast-down
         float dragForce = 0.0011f * v2 * g_aeroDragMult * g_cfg.aeroDragScale * (dt * 60.0f);
         float dragMult = std::clamp(1.0f - dragForce, 0.985f, 1.0f);
         velPtr[0] *= dragMult;
         velPtr[1] *= dragMult;
-        // Downforce from installed wings/splitters/diffusers/skirts
         float totalDF = (g_aeroFrontDF + g_aeroRearDF) * g_cfg.aeroDownforceScale;
-        if (totalDF > 0.01f) {
-            // Only press down gently when mostly level/grounded so jumps never glitch
-            if (fabsf(vz) < 0.12f) {
-                velPtr[2] -= 0.0045f * v2 * totalDF * (dt * 60.0f);
-            }
-            // Rear wing stability is now applied natively via fTractionBias/fTractionMultiplier below.
+        if (totalDF > 0.01f && fabsf(vz) < 0.12f) {
+            velPtr[2] -= 0.0045f * v2 * totalDF * (dt * 60.0f);
         }
     }
 
-    // --- Native Tire-Traction Modulation (NO scripted yaw pushes) ---
     if (g_hasOrigTract && g_lastHandlingPtr > 0x10000) {
         float tm = g_origTractMult;
         float tl = g_origTractLoss;
-        float tb = g_origTractBias; // higher = more front grip, less rear grip
+        float tb = g_origTractBias;
 
-        // 1) Progressive high-RPM / downshift over-rev rear load (calm enough for clean 1->2 pulls)
         if (g_engineOn && g_currentGear >= 1 && g_currentGear <= 6 && !clutchPressed && speedKmh > 14.0f) {
             float effRpm = std::max(s_rpmNorm, std::clamp(rawWheelRatio, 0.0f, 1.25f));
             if (effRpm > 0.86f) {
                 float over = std::clamp((effRpm - 0.86f) / 0.24f, 0.0f, 1.0f);
                 if (g_carDriveType == 'R') {
                     tl -= 0.09f * over;
-                    tb += 0.035f * over; // progressive rear lightness without snapping out in 2nd
+                    tb += 0.035f * over;
                 } else if (g_carDriveType == '4') {
                     tl -= 0.04f * over;
                     tb += 0.015f * over;
@@ -1491,23 +1408,19 @@ static void UpdateGearboxAndVehicle(void* veh) {
             }
         }
 
-        // 2) Longitudinal weight transfer (subtle so lifting for 1->2 shifts doesn't unload rear)
         if (speedKmh > 15.0f) {
             tb += std::clamp(-s_gLonSm * 0.020f, -0.015f, 0.025f);
         }
 
-        // 3) Aero downforce increases real tire grip proportionally to v^2
         if (g_cfg.aeroEnabled && speedKmh > 40.0f) {
             float vR = speedKmh / 200.0f;
             float v2 = vR * vR;
             float fDF = g_aeroFrontDF * g_cfg.aeroDownforceScale * v2;
             float rDF = g_aeroRearDF  * g_cfg.aeroDownforceScale * v2;
             tm += std::clamp((fDF + rDF) * 0.14f, 0.0f, 0.22f);
-            // More rear wing plants rear axle natively (shifts balance rearward)
             tb += std::clamp((fDF - rDF) * 0.05f, -0.06f, 0.04f);
         }
 
-        // Smooth handling transitions so grip never snaps abruptly across shifts or RPM thresholds
         static uintptr_t s_smoothHandlingPtr = 0;
         static float s_tmSm = 1.0f, s_tlSm = 0.8f, s_tbSm = 0.5f;
         if (s_smoothHandlingPtr != g_lastHandlingPtr) {
@@ -1535,7 +1448,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.brakeTempC    = g_brakeTempC;
     g_telemetry.brakeHeatNorm = std::clamp((g_brakeTempC - 35.0f) / 765.0f, 0.0f, 1.0f);
     for (int w = 0; w < 4; ++w) {
-        g_telemetry.wheelTempNorm[w] = std::clamp((g_wheelTempC[w] - 35.0f) / 765.0f, 0.0f, 1.0f);
+        g_telemetry.wheelTempNorm[w] = g_telemetry.brakeHeatNorm;
     }
     g_telemetry.brakesMelting = brakesMelting;
     g_telemetry.aeroDownforce = (g_aeroFrontDF + g_aeroRearDF) * g_cfg.aeroDownforceScale;
@@ -1543,8 +1456,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.aeroParts     = g_aeroPartCount;
 
     if (g_cfg.directVehicleWrite) {
-        // Speed-sensitive steering lock + smooth rate limit so rapid G27 snaps at speed
-        // don't throw the suspension violently from side to side like hydraulics 4+6.
         float speedLock = 1.0f / (1.0f + powf(std::max(0.0f, speedKmh) / 95.0f, 1.35f));
         speedLock = std::clamp(speedLock, 0.30f, 1.0f);
         float targetSteerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad * speedLock;
@@ -1564,7 +1475,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
 }
 
 // ============================================================================
-// Direct3D 9 Split HUD (Analog Needle Dials Bottom-Right + Minimap Panel Left)
+// Direct3D 9 Split HUD
 // ============================================================================
 struct HudVertex {
     float x, y, z, rhw;
@@ -1648,7 +1559,6 @@ static void BuildSmoothFontAtlas(IDirect3DDevice9* dev) {
     DeleteDC(hdc);
 }
 
-// Optional uncompressed 24/32-bit BMP loader (e.g. LogiWheelSA\gforce.bmp exported from GTA SA)
 static IDirect3DTexture9* TryLoadBmpTexture(IDirect3DDevice9* dev, const std::string& path) {
     FILE* f = nullptr;
     if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return nullptr;
@@ -1697,11 +1607,9 @@ static IDirect3DTexture9* TryLoadBmpTexture(IDirect3DDevice9* dev, const std::st
 
 static void BuildPoolBallTexture(IDirect3DDevice9* dev) {
     if (g_poolBallTex) return;
-    // Try user-supplied exported GTA SA pool-ball BMP first
     g_poolBallTex = TryLoadBmpTexture(dev, g_baseDir + "LogiWheelSA\\gforce.bmp");
     if (g_poolBallTex) return;
 
-    // Procedural glossy 3D pool-ball fallback
     constexpr int SZ = 128;
     IDirect3DTexture9* tex = nullptr;
     if (FAILED(dev->CreateTexture(SZ, SZ, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) || !tex) return;
@@ -1885,9 +1793,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     const float startDeg = 135.0f;
     const float sweepDeg = 270.0f;
 
-    // ------------------------------------------------------------------------
-    // BOTTOM-RIGHT: Twin Analog Needle Dials (Big RPM + Smaller Speedometer)
-    // ------------------------------------------------------------------------
     const float rSpd = std::clamp(g_cfg.hudSpeedoRadius, 36.0f, 110.0f) * s;
     const float rRpm = std::clamp(g_cfg.hudRpmRadius,    56.0f, 140.0f) * s;
 
@@ -1896,14 +1801,11 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     const float rcx = scx - rSpd - rRpm - 14.0f * s;
     const float rcy = static_cast<float>(vp.Height) - rRpm - g_cfg.hudOffsetBottom - 8.0f * s;
 
-    // --- 1. BIG ANALOG RPM TACHOMETER ---
     DrawFilledCircle(dev, rcx, rcy, rRpm + 5.0f * s, 48, 0xD80D1017);
     DrawArcRing(dev, rcx, rcy, rRpm - 4.0f * s, rRpm, startDeg, startDeg + sweepDeg, 48, 0xAA3A4456);
-    // Redline arc (6.5k - 8k)
     DrawArcRing(dev, rcx, rcy, rRpm - 9.0f * s, rRpm - 1.0f * s,
                 startDeg + sweepDeg * 0.80f, startDeg + sweepDeg, 16, 0xDDFF2B2B);
 
-    // Tick marks (0..8 major + half ticks)
     for (int i = 0; i <= 16; ++i) {
         float t = static_cast<float>(i) / 16.0f;
         float ang = (startDeg + sweepDeg * t) * kDeg2Rad;
@@ -1922,7 +1824,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
         }
     }
 
-    // RPM digital gear + drivetrain inside dial
     char gearStr[2] = { 'N', 0 };
     if (g_telemetry.gear == -1) gearStr[0] = 'R';
     else if (g_telemetry.gear >= 1 && g_telemetry.gear <= 6) gearStr[0] = static_cast<char>('0' + g_telemetry.gear);
@@ -1932,7 +1833,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
                         (g_telemetry.driveType == 'F') ? "FWD" : "RWD";
     DrawSmoothText(dev, rcx - 14.0f * s, rcy + 46.0f * s, 0.44f * s, 0xFF33B8FF, dtLbl);
 
-    // RPM needle/hand
     float rpmNorm = std::clamp(g_telemetry.rpmNorm, 0.0f, 1.0f);
     float rpmAng = (startDeg + sweepDeg * rpmNorm) * kDeg2Rad;
     DWORD needleCol = (rpmNorm >= 0.80f || g_telemetry.hitLimiter) ? 0xFFFF3030 : 0xFFFF6622;
@@ -1942,7 +1842,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     DrawFilledCircle(dev, rcx, rcy, 7.0f * s, 16, 0xFF222936);
     DrawFilledCircle(dev, rcx, rcy, 3.8f * s, 12, needleCol);
 
-    // Status badge above RPM dial
     if (!g_telemetry.engineOn) {
         DWORD badgeCol = g_telemetry.engineStalled ? 0xEEFF3030 : 0xEEFFAA22;
         const char* badgeTxt = g_telemetry.engineStalled ? "STALL" : "ENG OFF";
@@ -1954,7 +1853,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
         DrawSmoothText(dev, rcx - 34.0f * s, rcy - rRpm - 25.0f * s, 0.52f * s, 0xFF111111, "FFB TEST");
     }
 
-    // --- 2. SMALLER ANALOG SPEEDOMETER (KM/H) ---
     DrawFilledCircle(dev, scx, scy, rSpd + 4.0f * s, 40, 0xD80D1017);
     DrawArcRing(dev, scx, scy, rSpd - 3.5f * s, rSpd, startDeg, startDeg + sweepDeg, 40, 0xAA3A4456);
     for (int i = 0; i <= 12; ++i) {
@@ -1985,7 +1883,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
         DrawSmoothText(dev, scx - 20.0f * s, scy + rSpd - 16.0f * s, 0.30f * s, 0xFF7CD4FF, dfBuf);
     }
 
-    // --- 3. Round Boost Gauge + G-Force Pool-Ball (left of RPM dial) ---
     if (g_cfg.turboEnabled) {
         const float bR  = 31.0f * s;
         const float bIn = 24.5f * s;
@@ -2024,13 +1921,9 @@ static void RenderHUD(IDirect3DDevice9* dev) {
         DrawSmoothText(dev, gcx - 5.0f * s, gcy + gR + 1.0f * s, 0.36f * s, 0xFF9AA4B2, "G");
     }
 
-    // ------------------------------------------------------------------------
-    // BOTTOM-LEFT (next to minimap): Original H-Shifter Gate + 3 Pedal Bars
-    // ------------------------------------------------------------------------
     const float lx = static_cast<float>(g_cfg.hudLeftOffsetX) * s;
     const float ly = static_cast<float>(vp.Height) - static_cast<float>(g_cfg.hudLeftOffsetBottom) * s - 92.0f * s;
 
-    // 3 straight vertical pedal bars (C / B / T)
     DrawRect(dev, lx, ly, 58.0f * s, 92.0f * s, 0xCC0D1017);
     DrawRect(dev, lx, ly, 58.0f * s, 2.0f * s, 0xFF33B8FF);
     const float barBaseY = ly + 74.0f * s;
@@ -2045,7 +1938,7 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     drawBar(lx +  8.0f * s, g_telemetry.clutch,   0xFF3DA5FF, "C");
     drawBar(lx + 24.0f * s, g_telemetry.brake,    0xFFFF4545, "B");
     drawBar(lx + 40.0f * s, g_telemetry.throttle, 0xFF3BE374, "T");
-    // Slim brake rotor temperature bar right above the pedal panel
+
     if (g_cfg.brakeHeatEnabled && g_telemetry.brakeHeatNorm > 0.05f) {
         float ht = std::clamp(g_telemetry.brakeHeatNorm, 0.0f, 1.0f);
         DWORD hCol = g_telemetry.brakesMelting ? (((GetTickCount() / 160) & 1) ? 0xFFFF1A1A : 0xFFFF8800)
@@ -2057,7 +1950,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
         }
     }
 
-    // Circular arcade MT H-shifter gate (blank unavailable 4th/5th/6th legs dynamically!)
     const int mg = std::clamp(g_telemetry.maxGears, 1, 6);
     const float gRad = 46.0f * s;
     const float gcx  = lx + 64.0f * s + gRad + 4.0f * s;
@@ -2071,12 +1963,10 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     const float railW   = 2.6f * s;
     const DWORD railCol = 0xFFFFFFFF;
 
-    // Crossbar connecting active columns
     float barLeft  = colX[0];
     float barRight = (mg >= 5) ? colX[2] : (mg >= 3 ? colX[1] : colX[0]);
     DrawThickLine(dev, barLeft, gcy, barRight, gcy, railW, railCol);
 
-    // Draw vertical rail legs ONLY for gears that actually exist on this car!
     if (mg >= 1) DrawThickLine(dev, colX[0], topY, colX[0], gcy,  railW, railCol);
     if (mg >= 2) DrawThickLine(dev, colX[0], gcy,  colX[0], botY, railW, railCol);
     if (mg >= 3) DrawThickLine(dev, colX[1], topY, colX[1], gcy,  railW, railCol);
@@ -2084,11 +1974,9 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     if (mg >= 5) DrawThickLine(dev, colX[2], topY, colX[2], gcy,  railW, railCol);
     if (mg >= 6) DrawThickLine(dev, colX[2], gcy,  colX[2], botY, railW, railCol);
 
-    // Center MT badge
     DrawFilledCircle(dev, gcx, gcy, 9.0f * s, 20, 0xBB3A3E47);
     DrawSmoothText(dev, gcx - 7.5f * s, gcy - 6.0f * s, 0.34f * s, 0xFFE0E3E8, "MT");
 
-    // Gear number labels (blank completely if car doesn't have that gear!)
     auto drawGearLbl = [&](float sx, float sy, int gNum, const char* txt) {
         bool active = (g_telemetry.gear == gNum);
         DWORD col = active ? 0xFFFFFFFF : 0xFFD0D4DC;
@@ -2101,7 +1989,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     if (mg >= 5) drawGearLbl(colX[2], topY - 12.0f * s, 5, "5");
     if (mg >= 6) drawGearLbl(colX[2], botY + 11.0f * s, 6, "6");
 
-    // Glowing white/pink shift knob dot showing active gear position
     float knobX = gcx, knobY = gcy;
     if      (g_telemetry.gear == 1)  { knobX = colX[0]; knobY = topY; }
     else if (g_telemetry.gear == 2)  { knobX = colX[0]; knobY = botY; }
@@ -2117,38 +2004,6 @@ static void RenderHUD(IDirect3DDevice9* dev) {
         if (g_telemetry.gear == -1) {
             DrawSmoothText(dev, knobX - 4.5f * s, knobY - 6.0f * s, 0.36f * s, 0xFFFF2B2B, "R");
         }
-    }
-
-    // Compact 4-wheel brake heat diagram (FL, FR, RL, RR) right of the H-shifter gate
-    if (g_cfg.brakeHeatEnabled) {
-        const float wx = gcx + gRad + 14.0f * s;
-        const float wy = ly + 10.0f * s;
-        const float panelW = 54.0f * s;
-        const float panelH = 74.0f * s;
-        DrawRect(dev, wx, wy, panelW, panelH, 0x9912151C);
-        // Subtle axle lines
-        DrawThickLine(dev, wx + 13.0f * s, wy + 20.0f * s, wx + 41.0f * s, wy + 20.0f * s, 1.8f * s, 0x668E949E);
-        DrawThickLine(dev, wx + 13.0f * s, wy + 54.0f * s, wx + 41.0f * s, wy + 54.0f * s, 1.8f * s, 0x668E949E);
-        DrawThickLine(dev, wx + 27.0f * s, wy + 20.0f * s, wx + 27.0f * s, wy + 54.0f * s, 1.5f * s, 0x448E949E);
-
-        auto heatColor = [&](float ht) -> DWORD {
-            if (ht >= 0.85f) return ((GetTickCount() / 160) & 1) ? 0xFFFF1A1A : 0xFFFF8800;
-            if (ht >= 0.55f) return 0xFFFF6618;
-            if (ht >= 0.30f) return 0xFFFFC833;
-            return 0xFF6B778C;
-        };
-
-        const float steerVis = std::clamp(g_telemetry.steer, -1.0f, 1.0f) * 0.42f;
-        auto drawWheel = [&](float cx, float cy, float ang, float ht) {
-            float hw = 5.5f * s, hh = 11.5f * s;
-            float ca = cosf(ang), sa = sinf(ang);
-            float dx = -sa * hh, dy = ca * hh;
-            DrawThickLine(dev, cx - dx, cy - dy, cx + dx, cy + dy, hw * 2.0f, heatColor(ht));
-        };
-        drawWheel(wx + 13.0f * s, wy + 20.0f * s, steerVis, g_telemetry.wheelTempNorm[0]); // FL
-        drawWheel(wx + 41.0f * s, wy + 20.0f * s, steerVis, g_telemetry.wheelTempNorm[1]); // FR
-        drawWheel(wx + 13.0f * s, wy + 54.0f * s, 0.0f,     g_telemetry.wheelTempNorm[2]); // RL
-        drawWheel(wx + 41.0f * s, wy + 54.0f * s, 0.0f,     g_telemetry.wheelTempNorm[3]); // RR
     }
 
     sb->Apply();
@@ -2189,11 +2044,28 @@ static void PollWheel() {
         g_wheel->Poll();
     }
 
+    static bool s_hasValidAxisSample = false;
+    static LONG s_lastX = 0, s_lastY = 32767, s_lastRz = 32767, s_lastS1 = 32767;
+
     memcpy(g_prevButtons, g_state.rgbButtons, sizeof(g_prevButtons));
     hr = g_wheel->GetDeviceState(sizeof(DIJOYSTATE2), &g_state);
     if (FAILED(hr)) {
         g_wheel->Acquire();
         return;
+    }
+
+    if (g_state.lX == 0 && g_state.lY == 0 && g_state.lRz == 0) {
+        if (!s_hasValidAxisSample) return;
+        g_state.lX = s_lastX;
+        g_state.lY = s_lastY;
+        g_state.lRz = s_lastRz;
+        g_state.rglSlider[1] = s_lastS1;
+    } else {
+        s_lastX = g_state.lX;
+        s_lastY = g_state.lY;
+        s_lastRz = g_state.lRz;
+        s_lastS1 = g_state.rglSlider[1];
+        s_hasValidAxisSample = true;
     }
 
     g_telemetry.steer = NormalizeSteering();
@@ -2255,18 +2127,18 @@ static void PollWheel() {
         for (int i = 0; i < 32; ++i) {
             if (IsButtonDown(i)) pressed += std::to_string(i) + " ";
         }
-        LogMsg("X=%6ld Y=%6ld RZ=%6ld S1=%6ld | btns: %s| steer=%.2f thr=%.2f gas=%.2f brk=%.2f clu=%.2f gear=%d rpm=%.0f eng=%d spd=%.1f/%.0f",
+        LogMsg("X=%6ld Y=%6ld RZ=%6ld S1=%6ld | btns: %s| steer=%.2f thr=%.2f gas=%.3f brk=%.2f(out=%.2f) clu=%.2f gear=%d rpm=%.0f eng=%d spd=%.1f/%.0f",
                g_state.lX, g_state.lY, g_state.lRz, g_state.rglSlider[1],
                pressed.c_str(),
                g_telemetry.steer, g_telemetry.throttle, g_telemetry.appliedGas,
-               g_telemetry.brake, g_telemetry.clutch, g_telemetry.gear,
+               g_telemetry.brake, g_telemetry.appliedBrake, g_telemetry.clutch, g_telemetry.gear,
                g_telemetry.rpmValue, g_telemetry.engineOn ? 1 : 0,
                g_telemetry.speedKmh, g_telemetry.gearMaxKmh);
     }
 }
 
 // ============================================================================
-// MinHook Detours (CPad + CCamera::Process post-lock)
+// MinHook Detours
 // ============================================================================
 using UpdatePads_t    = void    (__cdecl*)();
 using PadAxisFn_t     = int16_t (__thiscall*)(void* thisPtr);
@@ -2292,7 +2164,6 @@ static void __cdecl Hook_UpdatePads() {
     if (pad0 && g_telemetry.deviceReady) {
         auto* sticks = reinterpret_cast<int16_t*>(pad0);
         void* rawVeh = GTASA::FindPlayerVehicle();
-        // On foot: clean WASD movement (blocks resting +32767 G27 pedals)
         if (g_cfg.blockNativeJoystickAxes && !rawVeh && !GTASA::IsPausedOrInMenu()) {
             int16_t lx = 0, ly = 0;
             if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000))  lx -= 128;
@@ -2302,8 +2173,6 @@ static void __cdecl Hook_UpdatePads() {
             sticks[0] = lx;
             sticks[1] = ly;
         }
-        // In car: zero ALL 4 analog stick axes (LX, LY, RX, RY) so gas/brake pedals
-        // NEVER feed into the camera! Only Q/E drive-by keys bypass camera lock.
         if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
             sticks[0] = 0;
             sticks[1] = 0;
@@ -2315,8 +2184,6 @@ static void __cdecl Hook_UpdatePads() {
 
 static void __fastcall Hook_CameraProcess(void* thisPtr, void* /*edx*/) {
     if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
-        // Restore camera behind vehicle BEFORE and AFTER processing so neither mouse
-        // nor resting pedals nor movement keys can swing the camera angle.
         GTASA::RestoreCameraBehindVehicle();
     }
     orig_CameraProcess(thisPtr);

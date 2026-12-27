@@ -5,9 +5,9 @@
 // Fixes applied:
 //   - Fixed cTransmission offsets (HANDLING_TRANS_BASE=0x30, NUM_GEARS=0x44, DRIVE=0x46, ENG=0x47)
 //   - Added DirectInput all-zero glitch guard (prevents X=0 Y=0 RZ=0 spike)
-//   - Fixed 3rd/4th gear ~70 km/h wall drag scaling
 //   - Simplified brakes into 1 unified heat/fade/melt value (g_brakeTempC)
-//   - Realistic high-gear stall & low-RPM bog scaling (prevents launching in 6th gear)
+//   - 2nd-gear startup allowed with throttle; 3rd-6th gear bog & stall on launch
+//   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -818,14 +818,13 @@ static bool  g_engineOn       = false;
 static bool  g_engineStalled  = false;
 static float g_carGearCaps[7] = { 0.0f, 45.0f, 85.0f, 125.0f, 165.0f, 205.0f, 250.0f };
 
-static const float kGearTorque[7] = { 0.0f, 1.00f, 0.86f, 0.74f, 0.62f, 0.50f, 0.42f };
-static constexpr float kReverseTorque = 0.75f;
+static constexpr float kReverseTorque = 0.80f;
 
 static float EngineTorqueCurve(float rpmNorm) {
-    if (rpmNorm < 0.12f) return 0.45f;
-    if (rpmNorm < 0.58f) return 0.55f + (rpmNorm - 0.12f) / 0.46f * 0.45f;
-    if (rpmNorm < 0.82f) return 1.00f;
-    return std::max(0.60f, 1.00f - (rpmNorm - 0.82f) / 0.18f * 0.35f);
+    if (rpmNorm < 0.12f) return 0.55f;
+    if (rpmNorm < 0.45f) return 0.65f + (rpmNorm - 0.12f) / 0.33f * 0.35f;
+    if (rpmNorm < 0.92f) return 1.00f;
+    return std::max(0.84f, 1.00f - (rpmNorm - 0.92f) / 0.08f * 0.16f);
 }
 
 // Unified single-value brake thermal state
@@ -1189,10 +1188,10 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.rpmNorm  = s_rpmNorm;
     g_telemetry.rpmValue = s_rpmNorm * g_cfg.redlineRpm;
 
-    // --- Realistic Stalling (including high-gear launch bog even under throttle) ---
+    // --- Realistic Stalling ---
+    // 1st & 2nd gear can launch cleanly if given throttle; 3rd-6th bog & stall from low speed
     static float s_stallAccum = 0.0f;
     if (g_engineOn && g_cfg.enableStalling && g_cfg.gearboxEnabled && g_currentGear != 0 && !clutchPressed) {
-        // Clutch engagement ratio: 0 = fully pressed, 1 = fully released
         float engRatio = 1.0f;
         if (g_cfg.clutchEnabled) {
             if (g_telemetry.clutch >= g_cfg.clutchBitePoint) engRatio = 0.0f;
@@ -1201,23 +1200,25 @@ static void UpdateGearboxAndVehicle(void* veh) {
                                   std::max(0.05f, g_cfg.clutchBitePoint - g_cfg.clutchDeadzone);
         }
 
-        bool launchStall = (speedKmh < g_cfg.stallSpeedKmh && g_telemetry.throttle < 0.22f && s_rpmNorm < (idleNorm + 0.06f));
+        float reqThrottle = (g_currentGear == 2) ? 0.28f : 0.20f;
+        bool launchStall = (speedKmh < g_cfg.stallSpeedKmh &&
+                            g_telemetry.throttle < reqThrottle &&
+                            s_rpmNorm < (idleNorm + 0.06f));
 
-        // High-gear bog threshold: min speed needed to keep the engine alive when clutch is out
-        // e.g. G2 ~6 km/h, G3 ~12 km/h, G4 ~20 km/h, G5 ~30 km/h, G6 ~40 km/h
+        // High-gear bog threshold applies to 3rd-6th gear (2nd gear launch is allowed with gas)
         float minAliveKmh = 0.0f;
-        if (g_currentGear >= 2 && g_currentGear <= 6 && gearMax > 1.0f) {
-            minAliveKmh = gearMax * 0.16f;
+        if (g_currentGear >= 3 && g_currentGear <= 6 && gearMax > 1.0f) {
+            float bogFrac = (g_currentGear == 3) ? 0.13f : 0.16f;
+            minAliveKmh = gearMax * bogFrac;
         }
-        bool highGearBog = (g_currentGear >= 2 && speedKmh < minAliveKmh && engRatio > 0.65f);
+        bool highGearBog = (g_currentGear >= 3 && speedKmh < minAliveKmh && engRatio > 0.65f);
 
         if (launchStall || highGearBog) {
             float stallRate = 1.0f;
             if (g_currentGear >= 4) stallRate = 2.6f;      // 4th-6th stall almost instantly at 0 km/h
-            else if (g_currentGear == 3) stallRate = 1.8f;
-            else if (g_currentGear == 2) stallRate = 1.2f;
+            else if (g_currentGear == 3) stallRate = 1.7f;
+            else if (g_currentGear == 2) stallRate = 1.15f;
 
-            // Slight extra grace if slipping the clutch or feathering throttle in 2nd
             if (engRatio < 0.90f) stallRate *= 0.6f;
 
             s_stallAccum += dt * stallRate;
@@ -1236,7 +1237,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         s_stallAccum = 0.0f;
     }
 
-    // --- Torque / Gas scaled honestly by gear ratio & low-RPM bog ---
+    // --- Torque / Gas scaled by gear ratio (2nd gear launchable; 4th-6th pull strong to top speed) ---
     float gas = g_telemetry.throttle;
     if (!g_engineOn || clutchPressed) {
         gas = 0.0f;
@@ -1250,21 +1251,24 @@ static void UpdateGearboxAndVehicle(void* veh) {
         } else if (g_currentGear >= 1 && g_currentGear <= 6) {
             if (speedKmh >= gearMax) { gas = 0.0f; hitLimit = true; }
             else {
-                // Real low-end bog when wheel speed is far below the gear's powerband
                 float gearSpeedRatio = (gearMax > 1.0f) ? std::clamp(speedKmh / gearMax, 0.0f, 1.0f) : 0.0f;
                 float bogScale = 1.0f;
-                if (g_currentGear >= 2 && gearSpeedRatio < 0.25f) {
-                    // Scales power down sharply in high gears at low speed (G6 at 0 km/h ~ 10-15% pull)
-                    float lowFloor = std::max(0.08f, 0.45f - 0.07f * g_currentGear);
-                    bogScale = lowFloor + (1.0f - lowFloor) * (gearSpeedRatio / 0.25f);
+                if (g_currentGear == 2 && gearSpeedRatio < 0.20f) {
+                    // Gentle 2nd-gear launch curve: bogs slightly off the line, then pulls smoothly
+                    bogScale = 0.45f + 0.55f * (gearSpeedRatio / 0.20f);
+                } else if (g_currentGear >= 3 && gearSpeedRatio < 0.24f) {
+                    // Sharp bog in 3rd-6th at low speed
+                    float lowFloor = std::max(0.08f, 0.42f - 0.06f * g_currentGear);
+                    bogScale = lowFloor + (1.0f - lowFloor) * (gearSpeedRatio / 0.24f);
                 }
 
-                static const float kRealGearPull[7] = { 0.0f, 1.00f, 0.80f, 0.64f, 0.50f, 0.38f, 0.30f };
+                // Strong upper-gear pull so gears 4-6 overcome drag and reach top speed
+                static const float kRealGearPull[7] = { 0.0f, 1.00f, 0.88f, 0.78f, 0.70f, 0.64f, 0.58f };
                 gas = std::clamp(g_telemetry.throttle * kRealGearPull[g_currentGear] * rpmTq * bogScale, 0.0f, 1.0f);
 
-                // Heavy lugging shudder / resistance if you force a high gear below its stall speed
-                if (g_currentGear >= 3 && gearSpeedRatio < 0.16f && g_telemetry.throttle > 0.1f) {
-                    float lugDrag = std::clamp(1.0f - 0.025f * (0.16f - gearSpeedRatio) / 0.16f * (dt * 60.0f), 0.96f, 1.0f);
+                // Heavy lugging shudder / resistance if forcing 3rd-6th below stall speed
+                if (g_currentGear >= 3 && gearSpeedRatio < 0.15f && g_telemetry.throttle > 0.1f) {
+                    float lugDrag = std::clamp(1.0f - 0.025f * (0.15f - gearSpeedRatio) / 0.15f * (dt * 60.0f), 0.96f, 1.0f);
                     velPtr[0] *= lugDrag;
                     velPtr[1] *= lugDrag;
                     vx = velPtr[0]; vy = velPtr[1];
@@ -1412,8 +1416,8 @@ static void UpdateGearboxAndVehicle(void* veh) {
     if (g_cfg.aeroEnabled && speedKmh > 30.0f) {
         float vRatio = speedKmh / 200.0f;
         float v2 = vRatio * vRatio;
-        float dragForce = 0.0011f * v2 * g_aeroDragMult * g_cfg.aeroDragScale * (dt * 60.0f);
-        float dragMult = std::clamp(1.0f - dragForce, 0.985f, 1.0f);
+        float dragForce = 0.00065f * v2 * g_aeroDragMult * g_cfg.aeroDragScale * (dt * 60.0f);
+        float dragMult = std::clamp(1.0f - dragForce, 0.990f, 1.0f);
         velPtr[0] *= dragMult;
         velPtr[1] *= dragMult;
         float totalDF = (g_aeroFrontDF + g_aeroRearDF) * g_cfg.aeroDownforceScale;

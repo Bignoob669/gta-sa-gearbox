@@ -3,11 +3,13 @@
 // ============================================================================
 // Build: GitHub Actions (Bignoob669/gta-sa-gearbox), Release Win32
 // Fixes applied:
-//   - Fixed cTransmission offsets (HANDLING_TRANS_BASE=0x30, NUM_GEARS=0x44, DRIVE=0x46, ENG=0x47)
-//   - Added DirectInput all-zero glitch guard (prevents X=0 Y=0 RZ=0 spike)
+//   - Fixed cTransmission offsets (HANDLING_TRANS_BASE=0x2C, DRIVE=0x48, ENG=0x49, NUM_GEARS=0x4A) & loop bounds
+//   - Added DirectInput all-zero glitch guard (preserves X, Y, RZ, SL0, SL1)
 //   - Simplified brakes into 1 unified heat/fade/melt value (g_brakeTempC)
 //   - 2nd-gear startup allowed with throttle; 3rd-6th gear bog & stall on launch
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
+//   - Hard post-process camera lock with F9 toggle, F11 snapshot/INI save, and mouse delta zeroing
+//   - Cooldown-throttled rumble & per-vehicle smoothing reset
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -54,8 +56,12 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_EXIT_VEH_JUSTDOWN = 0x540120; // __thiscall bool(void*)
 
     static constexpr uintptr_t ADDR_THE_CAMERA        = 0xB6F028; // CCamera TheCamera
+    static constexpr uintptr_t ADDR_CAM_MATRIX        = 0xB6F974; // CCamera::m_mCameraMatrix
     static constexpr uintptr_t ADDR_CAM_RESTORE       = 0x50B930; // CCamera::Restore() __thiscall
     static constexpr uintptr_t ADDR_CAM_PROCESS       = 0x52B730; // CCamera::Process() __thiscall
+
+    static constexpr uintptr_t ADDR_MOUSE_DELTA_X     = 0xB73424; // CPad::NewMouseControllerState.x
+    static constexpr uintptr_t ADDR_MOUSE_DELTA_Y     = 0xB73428; // CPad::NewMouseControllerState.y
 
     static constexpr uintptr_t ADDR_HWND_PS           = 0xC17054;
     static constexpr uintptr_t ADDR_D3D_HWND          = 0xC97C1C; // DirectX HWND copy
@@ -81,10 +87,10 @@ namespace GTASA {
     static constexpr uintptr_t HANDLING_SUSP_FORCE    = 0xAC;
     static constexpr uintptr_t HANDLING_SUSP_DAMP     = 0xB0;
     static constexpr uintptr_t HANDLING_MONETARY_VAL  = 0xD8;
-    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x30;     // cTransmission inside tHandlingData (1.0 US)
-    static constexpr uintptr_t TRANS_NUM_GEARS        = 0x44;     // uint8_t (1..6) at +0x74
-    static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x46;     // char 'F', 'R', '4' at +0x76
-    static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x47;     // char 'P', 'D', 'E' at +0x77
+    static constexpr uintptr_t HANDLING_TRANS_BASE    = 0x2C;     // cTransmission inside tHandlingData (1.0 US)
+    static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x48;     // char 'F', 'R', '4' at +0x74
+    static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x49;     // char 'P', 'D', 'E' at +0x75
+    static constexpr uintptr_t TRANS_NUM_GEARS        = 0x4A;     // uint8_t (1..6) at +0x76
 
     static constexpr uint32_t VEHICLE_AUTOMOBILE      = 0;
     static constexpr uint32_t VEHICLE_MTRUCK          = 1;
@@ -235,6 +241,13 @@ struct Config {
     bool  blockNativeJoystickAxes     = true;
     bool  lockCarCamera               = true;
     int   cameraLockToggleVK          = VK_F9;
+    int   cameraLockSaveVK            = VK_F11;
+    bool  cameraLockFollowSlope       = true;
+    float cameraLockSideOffset        = 0.0f;
+    float cameraLockBackOffset        = 6.0f;
+    float cameraLockHeightOffset      = 2.05f;
+    float cameraLockPitchDeg          = -8.5f;
+    float cameraLockYawOffsetDeg      = 0.0f;
     int   btnGear1                    = 8;
     int   btnGear2                    = 9;
     int   btnGear3                    = 10;
@@ -340,6 +353,11 @@ static float ReadIniFloat(const char* s, const char* k, float d) {
     sprintf_s(defBuf, "%.4f", d);
     return static_cast<float>(atof(ReadIniStr(s, k, defBuf).c_str()));
 }
+static void WriteIniFloat(const char* s, const char* k, float v) {
+    char buf[64];
+    sprintf_s(buf, "%.3f", v);
+    WritePrivateProfileStringA(s, k, buf, g_iniPath.c_str());
+}
 static int ParseButtonToken(const std::string& tok, int defVal) {
     if (tok.empty()) return defVal;
     if (_stricmp(tok.c_str(), "NONE") == 0) return -1;
@@ -348,6 +366,7 @@ static int ParseButtonToken(const std::string& tok, int defVal) {
 }
 
 static bool g_camLockActive = true;
+static bool g_camSnapshotValid = false;
 
 static void LoadConfig() {
     g_cfg.enabled               = ReadIniBool("General", "Enabled", true);
@@ -395,6 +414,13 @@ static void LoadConfig() {
     g_cfg.blockNativeJoystickAxes = ReadIniBool("Gearbox", "BlockNativeJoystickAxes", true);
     g_cfg.lockCarCamera           = ReadIniBool("Gearbox", "LockCarCamera", true);
     g_cfg.cameraLockToggleVK      = ReadIniInt("Gearbox", "CameraLockToggleVK", VK_F9);
+    g_cfg.cameraLockSaveVK        = ReadIniInt("Gearbox", "CameraLockSaveVK", VK_F11);
+    g_cfg.cameraLockFollowSlope   = ReadIniBool("Gearbox", "CameraLockFollowSlope", true);
+    g_cfg.cameraLockSideOffset    = ReadIniFloat("Gearbox", "CameraLockSideOffset", 0.0f);
+    g_cfg.cameraLockBackOffset    = ReadIniFloat("Gearbox", "CameraLockBackOffset", 6.0f);
+    g_cfg.cameraLockHeightOffset  = ReadIniFloat("Gearbox", "CameraLockHeightOffset", 2.05f);
+    g_cfg.cameraLockPitchDeg      = ReadIniFloat("Gearbox", "CameraLockPitchDeg", -8.5f);
+    g_cfg.cameraLockYawOffsetDeg  = ReadIniFloat("Gearbox", "CameraLockYawOffsetDeg", 0.0f);
     g_cfg.btnGear1              = ReadIniInt("Gearbox", "Gear1Button", 8);
     g_cfg.btnGear2              = ReadIniInt("Gearbox", "Gear2Button", 9);
     g_cfg.btnGear3              = ReadIniInt("Gearbox", "Gear3Button", 10);
@@ -458,6 +484,7 @@ static void LoadConfig() {
     g_cfg.ffbTestHotkeyVK       = ReadIniInt("Debug", "FFBTestHotkeyVK", VK_F10);
 
     g_camLockActive = g_cfg.lockCarCamera;
+    g_camSnapshotValid = (fabsf(g_cfg.cameraLockBackOffset) > 0.1f || fabsf(g_cfg.cameraLockSideOffset) > 0.05f);
 }
 
 // ============================================================================
@@ -478,6 +505,8 @@ static bool                 g_ffbTestRunning = false;
 static DWORD                g_ffbTestStart   = 0;
 static bool                 g_prevTestKey    = false;
 static bool                 g_prevCamLockKey = false;
+static bool                 g_prevCamSaveKey = false;
+static DWORD                g_lastAuxRumbleMs = 0;
 
 static void ReleaseFFB() {
     if (g_fxSpring)   { g_fxSpring->Release();   g_fxSpring   = nullptr; }
@@ -696,6 +725,14 @@ static void TriggerRumble(DWORD mag, DWORD durationMs) {
     g_fxRumble->SetParameters(&eff, DIEP_DURATION | DIEP_TYPESPECIFICPARAMS | DIEP_START);
 }
 
+static void TriggerRumbleThrottled(DWORD mag, DWORD durationMs, DWORD minIntervalMs) {
+    DWORD now = GetTickCount();
+    if (now - g_lastAuxRumbleMs >= minIntervalMs) {
+        g_lastAuxRumbleMs = now;
+        TriggerRumble(mag, durationMs);
+    }
+}
+
 static void UpdateFFB(bool inCar, float speedKmh) {
     if (!g_cfg.ffbEnabled || !g_wheel) return;
 
@@ -806,6 +843,131 @@ static void UpdateFFB(bool inCar, float speedKmh) {
 }
 
 // ============================================================================
+// Camera Lock Snapshot & Post-Process Matrix Lock
+// ============================================================================
+struct Vec3 { float x, y, z; };
+
+static inline float Dot3(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline Vec3 Add3(const Vec3& a, const Vec3& b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static inline Vec3 Sub3(const Vec3& a, const Vec3& b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static inline Vec3 Mul3(const Vec3& a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+static inline Vec3 Cross3(const Vec3& a, const Vec3& b) {
+    return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+}
+static inline Vec3 Norm3(const Vec3& v) {
+    float l = sqrtf(Dot3(v, v));
+    if (l < 1e-6f) return { 0.0f, 1.0f, 0.0f };
+    return { v.x / l, v.y / l, v.z / l };
+}
+
+static void BuildCarCamBasis(void* veh, bool followSlope, Vec3& outRight, Vec3& outFwd, Vec3& outUp) {
+    const Vec3 worldUp = { 0.0f, 0.0f, 1.0f };
+    uintptr_t v = reinterpret_cast<uintptr_t>(veh);
+    uintptr_t matPtr = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_MATRIX_PTR);
+    Vec3 vehFwd = { 0.0f, 1.0f, 0.0f };
+    if (matPtr && matPtr > 0x10000) {
+        vehFwd = {
+            *reinterpret_cast<float*>(matPtr + 0x10),
+            *reinterpret_cast<float*>(matPtr + 0x14),
+            *reinterpret_cast<float*>(matPtr + 0x18)
+        };
+    }
+    if (followSlope) {
+        outFwd = Norm3(vehFwd);
+        if (fabsf(Dot3(outFwd, worldUp)) > 0.98f) outFwd = { 0.0f, 1.0f, 0.0f };
+    } else {
+        outFwd = Norm3({ vehFwd.x, vehFwd.y, 0.0f });
+    }
+    outRight = Norm3(Cross3(outFwd, worldUp));
+    outUp    = Norm3(Cross3(outRight, outFwd));
+}
+
+static void SaveCameraLockSnapshot(void* veh) {
+    if (!veh) return;
+    uintptr_t v = reinterpret_cast<uintptr_t>(veh);
+    uintptr_t vMat = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_MATRIX_PTR);
+    if (!vMat || vMat <= 0x10000) return;
+
+    Vec3 vehPos = {
+        *reinterpret_cast<float*>(vMat + 0x30),
+        *reinterpret_cast<float*>(vMat + 0x34),
+        *reinterpret_cast<float*>(vMat + 0x38)
+    };
+    float* cMat = reinterpret_cast<float*>(GTASA::ADDR_CAM_MATRIX);
+    Vec3 camRight = { cMat[0],  cMat[1],  cMat[2]  };
+    Vec3 camFwd   = Norm3({ cMat[4],  cMat[5],  cMat[6]  });
+    Vec3 camPos   = { cMat[12], cMat[13], cMat[14] };
+    (void)camRight;
+
+    Vec3 right, fwd, up;
+    BuildCarCamBasis(veh, g_cfg.cameraLockFollowSlope, right, fwd, up);
+
+    Vec3 rel = Sub3(camPos, vehPos);
+    g_cfg.cameraLockSideOffset   = std::clamp(Dot3(rel, right), -12.0f, 12.0f);
+    g_cfg.cameraLockBackOffset   = std::clamp(-Dot3(rel, fwd),   1.5f,  20.0f);
+    g_cfg.cameraLockHeightOffset = std::clamp(Dot3(rel, up),    0.6f,  10.0f);
+
+    float cfR = Dot3(camFwd, right);
+    float cfF = Dot3(camFwd, fwd);
+    float cfU = Dot3(camFwd, up);
+    float horiz = sqrtf(cfR * cfR + cfF * cfF);
+    constexpr float kRadToDeg = 57.2957795f;
+    g_cfg.cameraLockPitchDeg     = std::clamp(atan2f(cfU, horiz) * kRadToDeg, -45.0f, 25.0f);
+    g_cfg.cameraLockYawOffsetDeg = std::clamp(atan2f(cfR, cfF)   * kRadToDeg, -60.0f, 60.0f);
+    g_camSnapshotValid = true;
+    g_camLockActive = true;
+
+    WriteIniFloat("Gearbox", "CameraLockSideOffset",   g_cfg.cameraLockSideOffset);
+    WriteIniFloat("Gearbox", "CameraLockBackOffset",   g_cfg.cameraLockBackOffset);
+    WriteIniFloat("Gearbox", "CameraLockHeightOffset", g_cfg.cameraLockHeightOffset);
+    WriteIniFloat("Gearbox", "CameraLockPitchDeg",     g_cfg.cameraLockPitchDeg);
+    WriteIniFloat("Gearbox", "CameraLockYawOffsetDeg", g_cfg.cameraLockYawOffsetDeg);
+    WritePrivateProfileStringA("Gearbox", "LockCarCamera", "1", g_iniPath.c_str());
+
+    LogMsg("Camera snapshot saved & locked: side=%.2f back=%.2f h=%.2f pitch=%.1f yaw=%.1f",
+           g_cfg.cameraLockSideOffset, g_cfg.cameraLockBackOffset, g_cfg.cameraLockHeightOffset,
+           g_cfg.cameraLockPitchDeg, g_cfg.cameraLockYawOffsetDeg);
+}
+
+static void ApplyLockedCameraPose(void* veh) {
+    if (!g_camLockActive || !g_cfg.lockCarCamera || !g_camSnapshotValid || !veh) return;
+    if (GTASA::IsPausedOrInMenu() || GTASA::IsDriveByLookHeld()) return;
+
+    uintptr_t v = reinterpret_cast<uintptr_t>(veh);
+    uintptr_t vMat = *reinterpret_cast<uintptr_t*>(v + GTASA::VEH_MATRIX_PTR);
+    if (!vMat || vMat <= 0x10000) return;
+
+    Vec3 vehPos = {
+        *reinterpret_cast<float*>(vMat + 0x30),
+        *reinterpret_cast<float*>(vMat + 0x34),
+        *reinterpret_cast<float*>(vMat + 0x38)
+    };
+
+    Vec3 right, fwd, up;
+    BuildCarCamBasis(veh, g_cfg.cameraLockFollowSlope, right, fwd, up);
+
+    Vec3 camPos = Add3(vehPos, Add3(Mul3(right, g_cfg.cameraLockSideOffset),
+                               Add3(Mul3(fwd, -g_cfg.cameraLockBackOffset),
+                                    Mul3(up, g_cfg.cameraLockHeightOffset))));
+
+    constexpr float kDegToRad = 0.0174532925f;
+    float pitch = g_cfg.cameraLockPitchDeg * kDegToRad;
+    float yaw   = g_cfg.cameraLockYawOffsetDeg * kDegToRad;
+
+    Vec3 camFwd = Norm3(Add3(Mul3(right, cosf(pitch) * sinf(yaw)),
+                             Add3(Mul3(fwd,   cosf(pitch) * cosf(yaw)),
+                                  Mul3(up,    sinf(pitch)))));
+    Vec3 camRight = Norm3(Cross3(camFwd, up));
+    Vec3 camUp    = Norm3(Cross3(camRight, camFwd));
+
+    float* cMat = reinterpret_cast<float*>(GTASA::ADDR_CAM_MATRIX);
+    cMat[0]  = camRight.x; cMat[1]  = camRight.y; cMat[2]  = camRight.z;
+    cMat[4]  = camFwd.x;   cMat[5]  = camFwd.y;   cMat[6]  = camFwd.z;
+    cMat[8]  = camUp.x;    cMat[9]  = camUp.y;    cMat[10] = camUp.z;
+    cMat[12] = camPos.x;   cMat[13] = camPos.y;   cMat[14] = camPos.z;
+}
+
+// ============================================================================
 // Safe Manual Gearbox, Ignition/Stalling & Real RPM Simulation
 // ============================================================================
 static int   g_currentGear    = 0;
@@ -838,6 +1000,7 @@ static bool  g_hasOrigTract    = false;
 static float g_origTractMult   = 0.70f;
 static float g_origTractLoss   = 0.80f;
 static float g_origTractBias   = 0.50f;
+static bool  g_resetSimState   = false;
 
 static void RestoreOriginalTraction() {
     if (g_hasOrigTract && g_lastHandlingPtr > 0x10000) {
@@ -866,11 +1029,13 @@ static void RefreshVehicleHandling(void* veh) {
         g_carMassKg = 1500.0f;
         g_engineOn = !g_cfg.requireIgnition;
         g_engineStalled = false;
+        g_resetSimState = true;
         return;
     }
     if (veh == g_lastVehPtr) return;
     RestoreOriginalTraction();
     g_lastVehPtr = veh;
+    g_resetSimState = true;
 
     g_engineOn = !g_cfg.requireIgnition;
     g_engineStalled = false;
@@ -925,7 +1090,8 @@ static void RefreshVehicleHandling(void* veh) {
         float revRaw = *reinterpret_cast<float*>(trans + 0);
         float revKmh = fabsf(revRaw) * 180.0f;
         g_carGearCaps[0] = (revKmh >= 12.0f && revKmh <= 90.0f) ? revKmh : g_cfg.reverseMaxKmh;
-        for (int g = 1; g <= g_carMaxGears; ++g) {
+        int capLimit = std::min(g_carMaxGears, 6);
+        for (int g = 1; g <= capLimit; ++g) {
             float gearMaxRaw = *reinterpret_cast<float*>(trans + g * 12);
             float gearKmh = gearMaxRaw * 180.0f;
             if (gearKmh >= 18.0f && gearKmh <= 320.0f) g_carGearCaps[g] = gearKmh;
@@ -1057,7 +1223,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
             if (g_engineOn) {
                 g_engineOn = false;
                 g_engineStalled = true;
-                if (g_cfg.ffbEnabled) TriggerRumble(7500, 260);
+                if (g_cfg.ffbEnabled) TriggerRumbleThrottled(7500, 260, 400);
                 LogMsg("Engine STALLED: shifted into gear %d (car only has %d gears).", desiredGear, g_carMaxGears);
             }
             desiredGear = 0;
@@ -1086,6 +1252,31 @@ static void UpdateGearboxAndVehicle(void* veh) {
     static float s_prevSpdDropCheck = 0.0f;
     static bool  s_hasPrevSpdCheck  = false;
     static DWORD s_lastImpactDragMs = 0;
+    static float s_rpmNorm = 0.11f;
+    static float s_limiterTimer = 0.0f;
+    static float s_stallAccum = 0.0f;
+    static bool  s_hasPrevG = false;
+    static float s_prevGVx  = 0.0f, s_prevGVy = 0.0f, s_prevGVz = 0.0f;
+    static float s_gLatSm   = 0.0f, s_gLonSm  = 0.0f;
+    static float s_boostNorm = 0.0f;
+    static float s_gasSm = 0.0f;
+    static float s_steerRadSm = 0.0f;
+
+    if (g_resetSimState) {
+        g_resetSimState = false;
+        s_prevSpdDropCheck = speedKmh;
+        s_hasPrevSpdCheck = false;
+        s_rpmNorm = 0.11f;
+        s_limiterTimer = 0.0f;
+        s_stallAccum = 0.0f;
+        s_hasPrevG = false;
+        s_gLatSm = 0.0f;
+        s_gLonSm = 0.0f;
+        s_boostNorm = 0.0f;
+        s_gasSm = 0.0f;
+        s_steerRadSm = 0.0f;
+    }
+
     float rawSpeedKmh = speedKmh;
     if (s_hasPrevSpdCheck && g_cfg.pedImpactDrag > 0.01f && speedKmh > 12.0f &&
         g_telemetry.brake < 0.05f && (now - s_lastImpactDragMs > 150)) {
@@ -1119,7 +1310,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
             if (canStart) {
                 g_engineOn = true;
                 g_engineStalled = false;
-                if (g_cfg.ffbEnabled) TriggerRumble(3500, 180);
+                if (g_cfg.ffbEnabled) TriggerRumbleThrottled(3500, 180, 250);
                 LogMsg("Engine STARTED (gear=%d clu=%.2f)", g_currentGear, g_telemetry.clutch);
             } else {
                 LogMsg("Ignition blocked: shift to Neutral or press clutch.");
@@ -1138,8 +1329,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         gearMax = g_carGearCaps[g_currentGear];
     }
 
-    static float s_rpmNorm = 0.11f;
-    static float s_limiterTimer = 0.0f;
     const float idleNorm = std::clamp(g_cfg.idleRpm / std::max(3000.0f, g_cfg.redlineRpm), 0.08f, 0.20f);
     float clutchCoupling = 1.0f;
 
@@ -1189,8 +1378,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.rpmValue = s_rpmNorm * g_cfg.redlineRpm;
 
     // --- Realistic Stalling ---
-    // 1st & 2nd gear can launch cleanly if given throttle; 3rd-6th bog & stall from low speed
-    static float s_stallAccum = 0.0f;
     if (g_engineOn && g_cfg.enableStalling && g_cfg.gearboxEnabled && g_currentGear != 0 && !clutchPressed) {
         float engRatio = 1.0f;
         if (g_cfg.clutchEnabled) {
@@ -1205,7 +1392,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
                             g_telemetry.throttle < reqThrottle &&
                             s_rpmNorm < (idleNorm + 0.06f));
 
-        // High-gear bog threshold applies to 3rd-6th gear (2nd gear launch is allowed with gas)
         float minAliveKmh = 0.0f;
         if (g_currentGear >= 3 && g_currentGear <= 6 && gearMax > 1.0f) {
             float bogFrac = (g_currentGear == 3) ? 0.13f : 0.16f;
@@ -1215,7 +1401,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
 
         if (launchStall || highGearBog) {
             float stallRate = 1.0f;
-            if (g_currentGear >= 4) stallRate = 2.6f;      // 4th-6th stall almost instantly at 0 km/h
+            if (g_currentGear >= 4) stallRate = 2.6f;
             else if (g_currentGear == 3) stallRate = 1.7f;
             else if (g_currentGear == 2) stallRate = 1.15f;
 
@@ -1226,7 +1412,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 g_engineOn = false;
                 g_engineStalled = true;
                 s_stallAccum = 0.0f;
-                if (g_cfg.ffbEnabled) TriggerRumble(7500, 260);
+                if (g_cfg.ffbEnabled) TriggerRumbleThrottled(7500, 260, 400);
                 LogMsg("Engine STALLED in gear %d (spd=%.1f minAlive=%.1f thr=%.2f clu=%.2f)",
                        g_currentGear, speedKmh, minAliveKmh, g_telemetry.throttle, g_telemetry.clutch);
             }
@@ -1237,7 +1423,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         s_stallAccum = 0.0f;
     }
 
-    // --- Torque / Gas scaled by gear ratio (2nd gear launchable; 4th-6th pull strong to top speed) ---
+    // --- Torque / Gas scaled by gear ratio ---
     float gas = g_telemetry.throttle;
     if (!g_engineOn || clutchPressed) {
         gas = 0.0f;
@@ -1254,19 +1440,15 @@ static void UpdateGearboxAndVehicle(void* veh) {
                 float gearSpeedRatio = (gearMax > 1.0f) ? std::clamp(speedKmh / gearMax, 0.0f, 1.0f) : 0.0f;
                 float bogScale = 1.0f;
                 if (g_currentGear == 2 && gearSpeedRatio < 0.20f) {
-                    // Gentle 2nd-gear launch curve: bogs slightly off the line, then pulls smoothly
                     bogScale = 0.45f + 0.55f * (gearSpeedRatio / 0.20f);
                 } else if (g_currentGear >= 3 && gearSpeedRatio < 0.24f) {
-                    // Sharp bog in 3rd-6th at low speed
                     float lowFloor = std::max(0.08f, 0.42f - 0.06f * g_currentGear);
                     bogScale = lowFloor + (1.0f - lowFloor) * (gearSpeedRatio / 0.24f);
                 }
 
-                // Strong upper-gear pull so gears 4-6 overcome drag and reach top speed
                 static const float kRealGearPull[7] = { 0.0f, 1.00f, 0.88f, 0.78f, 0.70f, 0.64f, 0.58f };
                 gas = std::clamp(g_telemetry.throttle * kRealGearPull[g_currentGear] * rpmTq * bogScale, 0.0f, 1.0f);
 
-                // Heavy lugging shudder / resistance if forcing 3rd-6th below stall speed
                 if (g_currentGear >= 3 && gearSpeedRatio < 0.15f && g_telemetry.throttle > 0.1f) {
                     float lugDrag = std::clamp(1.0f - 0.025f * (0.15f - gearSpeedRatio) / 0.15f * (dt * 60.0f), 0.96f, 1.0f);
                     velPtr[0] *= lugDrag;
@@ -1286,12 +1468,9 @@ static void UpdateGearboxAndVehicle(void* veh) {
         velPtr[0] *= overDrag;
         velPtr[1] *= overDrag;
         vx = velPtr[0]; vy = velPtr[1];
-        if (g_cfg.ffbEnabled) TriggerRumble(4200, 90);
+        if (g_cfg.ffbEnabled) TriggerRumbleThrottled(4200, 90, 140);
     }
 
-    static bool  s_hasPrevG = false;
-    static float s_prevGVx  = 0.0f, s_prevGVy = 0.0f, s_prevGVz = 0.0f;
-    static float s_gLatSm   = 0.0f, s_gLonSm  = 0.0f;
     if (s_hasPrevG && dt > 0.002f) {
         float ax = (vx - s_prevGVx) * 50.0f / dt;
         float ay = (vy - s_prevGVy) * 50.0f / dt;
@@ -1325,7 +1504,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         *turnY = std::clamp(*turnY + cosf(tSec * 19.0f) * 0.0016f * valNorm * (dt * 60.0f), -0.35f, 0.35f);
     }
 
-    static float s_boostNorm = 0.0f;
     float maxBar = std::max(0.2f, g_cfg.turboMaxBar);
     float targetBoost = 0.0f;
     if (g_cfg.turboEnabled && g_engineOn) {
@@ -1341,7 +1519,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
     } else {
         s_boostNorm *= std::max(0.0f, 1.0f - 6.0f * dt);
     }
-    static float s_gasSm = 0.0f;
     if (!g_engineOn || clutchPressed || g_currentGear == 0) {
         s_gasSm = (g_engineOn && speedKmh > 1.5f) ? 0.005f : 0.0f;
     } else if (gas > s_gasSm) {
@@ -1400,7 +1577,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
             float over = std::clamp((g_brakeTempC - meltTemp) / 200.0f, 0.0f, 1.0f);
             biteMult = 0.42f - 0.17f * over;
             if (g_telemetry.brake > 0.2f && speedKmh > 25.0f && g_cfg.ffbEnabled) {
-                TriggerRumble(4200, 90);
+                TriggerRumbleThrottled(4200, 90, 140);
             }
         } else if (g_brakeTempC > fadeStart) {
             float t = (g_brakeTempC - fadeStart) / (meltTemp - fadeStart);
@@ -1499,7 +1676,6 @@ static void UpdateGearboxAndVehicle(void* veh) {
         float speedLock = 1.0f / (1.0f + powf(std::max(0.0f, speedKmh) / 95.0f, 1.35f));
         speedLock = std::clamp(speedLock, 0.30f, 1.0f);
         float targetSteerRad = -g_telemetry.steer * g_cfg.maxSteerAngleRad * speedLock;
-        static float s_steerRadSm = 0.0f;
         float steerRate = (speedKmh > 30.0f) ? 9.5f : 14.0f;
         s_steerRadSm += (targetSteerRad - s_steerRadSm) * std::clamp(dt * steerRate, 0.0f, 1.0f);
         float steerRad = s_steerRadSm;
@@ -1509,7 +1685,7 @@ static void UpdateGearboxAndVehicle(void* veh) {
         static bool s_loggedDirect = false;
         if (!s_loggedDirect && (fabsf(gas) > 0.05f || fabsf(g_telemetry.steer) > 0.1f)) {
             s_loggedDirect = true;
-            LogMsg("DIRECT WRITE HIT: steerRad=%.2f gas=%.2f brk=%.2f", steerRad, gas, g_telemetry.brake);
+            LogMsg("DIRECT WRITE HIT: steerRad=%.2f gas=%.2f brk=%.2f", steerRad, gas, brkOut);
         }
     }
 }
@@ -1804,9 +1980,14 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     D3DVIEWPORT9 vp = {};
     if (FAILED(dev->GetViewport(&vp))) return;
 
-    IDirect3DStateBlock9* sb = nullptr;
-    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb)) || !sb) return;
-    sb->Capture();
+    DWORD prevZEnable = TRUE, prevCull = D3DCULL_CCW, prevLighting = TRUE, prevAlpha = FALSE, prevSrc = D3DBLEND_ONE, prevDst = D3DBLEND_ZERO, prevScissor = FALSE;
+    dev->GetRenderState(D3DRS_ZENABLE, &prevZEnable);
+    dev->GetRenderState(D3DRS_CULLMODE, &prevCull);
+    dev->GetRenderState(D3DRS_LIGHTING, &prevLighting);
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &prevAlpha);
+    dev->GetRenderState(D3DRS_SRCBLEND, &prevSrc);
+    dev->GetRenderState(D3DRS_DESTBLEND, &prevDst);
+    dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &prevScissor);
 
     dev->SetVertexShader(nullptr);
     dev->SetPixelShader(nullptr);
@@ -1836,10 +2017,10 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     const float rSpd = std::clamp(g_cfg.hudSpeedoRadius, 36.0f, 110.0f) * s;
     const float rRpm = std::clamp(g_cfg.hudRpmRadius,    56.0f, 140.0f) * s;
 
-    const float scx = static_cast<float>(vp.Width) - rSpd - g_cfg.hudOffsetRight;
-    const float scy = static_cast<float>(vp.Height) - rSpd - g_cfg.hudOffsetBottom - 8.0f * s;
+    const float scx = static_cast<float>(vp.Width) - rSpd - g_cfg.hudOffsetRight * s;
+    const float scy = static_cast<float>(vp.Height) - rSpd - (g_cfg.hudOffsetBottom + 8.0f) * s;
     const float rcx = scx - rSpd - rRpm - 14.0f * s;
-    const float rcy = static_cast<float>(vp.Height) - rRpm - g_cfg.hudOffsetBottom - 8.0f * s;
+    const float rcy = static_cast<float>(vp.Height) - rRpm - (g_cfg.hudOffsetBottom + 8.0f) * s;
 
     DrawFilledCircle(dev, rcx, rcy, rRpm + 5.0f * s, 48, 0xD80D1017);
     DrawArcRing(dev, rcx, rcy, rRpm - 4.0f * s, rRpm, startDeg, startDeg + sweepDeg, 48, 0xAA3A4456);
@@ -1962,7 +2143,7 @@ static void RenderHUD(IDirect3DDevice9* dev) {
     }
 
     const float lx = static_cast<float>(g_cfg.hudLeftOffsetX) * s;
-    const float ly = static_cast<float>(vp.Height) - static_cast<float>(g_cfg.hudLeftOffsetBottom) * s - 92.0f * s;
+    const float ly = static_cast<float>(vp.Height) - static_cast<float>(g_cfg.hudLeftOffsetBottom + 92.0f) * s;
 
     DrawRect(dev, lx, ly, 58.0f * s, 92.0f * s, 0xCC0D1017);
     DrawRect(dev, lx, ly, 58.0f * s, 2.0f * s, 0xFF33B8FF);
@@ -2046,8 +2227,13 @@ static void RenderHUD(IDirect3DDevice9* dev) {
         }
     }
 
-    sb->Apply();
-    sb->Release();
+    dev->SetRenderState(D3DRS_ZENABLE, prevZEnable);
+    dev->SetRenderState(D3DRS_CULLMODE, prevCull);
+    dev->SetRenderState(D3DRS_LIGHTING, prevLighting);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, prevAlpha);
+    dev->SetRenderState(D3DRS_SRCBLEND, prevSrc);
+    dev->SetRenderState(D3DRS_DESTBLEND, prevDst);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, prevScissor);
 }
 
 static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
@@ -2070,7 +2256,7 @@ static void TryHookD3D9() {
 }
 
 // ============================================================================
-// Wheel Polling & Camera Lock Toggle
+// Wheel Polling & Camera Lock Hotkeys
 // ============================================================================
 static void PollWheel() {
     if (!g_cfg.enabled) return;
@@ -2085,7 +2271,7 @@ static void PollWheel() {
     }
 
     static bool s_hasValidAxisSample = false;
-    static LONG s_lastX = 0, s_lastY = 32767, s_lastRz = 32767, s_lastS1 = 32767;
+    static LONG s_lastX = 0, s_lastY = 32767, s_lastRz = 32767, s_lastS0 = 32767, s_lastS1 = 32767;
 
     memcpy(g_prevButtons, g_state.rgbButtons, sizeof(g_prevButtons));
     hr = g_wheel->GetDeviceState(sizeof(DIJOYSTATE2), &g_state);
@@ -2099,11 +2285,13 @@ static void PollWheel() {
         g_state.lX = s_lastX;
         g_state.lY = s_lastY;
         g_state.lRz = s_lastRz;
+        g_state.rglSlider[0] = s_lastS0;
         g_state.rglSlider[1] = s_lastS1;
     } else {
         s_lastX = g_state.lX;
         s_lastY = g_state.lY;
         s_lastRz = g_state.lRz;
+        s_lastS0 = g_state.rglSlider[0];
         s_lastS1 = g_state.rglSlider[1];
         s_hasValidAxisSample = true;
     }
@@ -2124,6 +2312,9 @@ static void PollWheel() {
         ? NormalizePedal(g_cfg.clutchAxis, g_cfg.invertClutch, g_cfg.clutchDeadzone, 1.0f)
         : 0.0f;
 
+    void* veh = GTASA::FindPlayerVehicle();
+    bool isCar = GTASA::IsSupportedCar(veh);
+
     if (g_cfg.cameraLockToggleVK > 0) {
         bool camKeyDown = (GetAsyncKeyState(g_cfg.cameraLockToggleVK) & 0x8000) != 0;
         if (camKeyDown && !g_prevCamLockKey) {
@@ -2132,10 +2323,15 @@ static void PollWheel() {
         }
         g_prevCamLockKey = camKeyDown;
     }
+    if (g_cfg.cameraLockSaveVK > 0 && isCar && !GTASA::IsPausedOrInMenu()) {
+        bool saveKeyDown = (GetAsyncKeyState(g_cfg.cameraLockSaveVK) & 0x8000) != 0;
+        if (saveKeyDown && !g_prevCamSaveKey) {
+            SaveCameraLockSnapshot(veh);
+        }
+        g_prevCamSaveKey = saveKeyDown;
+    }
     g_telemetry.camLockActive = g_camLockActive;
 
-    void* veh = GTASA::FindPlayerVehicle();
-    bool isCar = GTASA::IsSupportedCar(veh);
     if (veh != g_lastAnyVehPtr) {
         g_lastAnyVehPtr = veh;
         if (veh) {
@@ -2213,20 +2409,25 @@ static void __cdecl Hook_UpdatePads() {
             sticks[0] = lx;
             sticks[1] = ly;
         }
-        if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
+        if (g_camLockActive && g_cfg.lockCarCamera && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
             sticks[0] = 0;
             sticks[1] = 0;
             sticks[2] = 0;
             sticks[3] = 0;
+            *reinterpret_cast<int16_t*>(GTASA::ADDR_MOUSE_DELTA_X) = 0;
+            *reinterpret_cast<int16_t*>(GTASA::ADDR_MOUSE_DELTA_Y) = 0;
         }
     }
 }
 
 static void __fastcall Hook_CameraProcess(void* thisPtr, void* /*edx*/) {
-    if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
+    if (g_camLockActive && g_cfg.lockCarCamera && g_telemetry.inVehicle && !g_camSnapshotValid && !GTASA::IsDriveByLookHeld()) {
         GTASA::RestoreCameraBehindVehicle();
     }
     orig_CameraProcess(thisPtr);
+    if (g_telemetry.inVehicle) {
+        ApplyLockedCameraPose(GTASA::FindPlayerVehicle());
+    }
 }
 
 static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {

@@ -7,6 +7,7 @@
 //   - Added DirectInput all-zero glitch guard (prevents X=0 Y=0 RZ=0 spike)
 //   - Fixed 3rd/4th gear ~70 km/h wall drag scaling
 //   - Simplified brakes into 1 unified heat/fade/melt value (g_brakeTempC)
+//   - Realistic high-gear stall & low-RPM bog scaling (prevents launching in 6th gear)
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -1188,18 +1189,45 @@ static void UpdateGearboxAndVehicle(void* veh) {
     g_telemetry.rpmNorm  = s_rpmNorm;
     g_telemetry.rpmValue = s_rpmNorm * g_cfg.redlineRpm;
 
+    // --- Realistic Stalling (including high-gear launch bog even under throttle) ---
     static float s_stallAccum = 0.0f;
     if (g_engineOn && g_cfg.enableStalling && g_cfg.gearboxEnabled && g_currentGear != 0 && !clutchPressed) {
+        // Clutch engagement ratio: 0 = fully pressed, 1 = fully released
+        float engRatio = 1.0f;
+        if (g_cfg.clutchEnabled) {
+            if (g_telemetry.clutch >= g_cfg.clutchBitePoint) engRatio = 0.0f;
+            else if (g_telemetry.clutch > g_cfg.clutchDeadzone)
+                engRatio = 1.0f - (g_telemetry.clutch - g_cfg.clutchDeadzone) /
+                                  std::max(0.05f, g_cfg.clutchBitePoint - g_cfg.clutchDeadzone);
+        }
+
         bool launchStall = (speedKmh < g_cfg.stallSpeedKmh && g_telemetry.throttle < 0.22f && s_rpmNorm < (idleNorm + 0.06f));
-        bool highGearBog = (g_currentGear >= 3 && speedKmh < 8.0f && g_telemetry.throttle < 0.35f);
+
+        // High-gear bog threshold: min speed needed to keep the engine alive when clutch is out
+        // e.g. G2 ~6 km/h, G3 ~12 km/h, G4 ~20 km/h, G5 ~30 km/h, G6 ~40 km/h
+        float minAliveKmh = 0.0f;
+        if (g_currentGear >= 2 && g_currentGear <= 6 && gearMax > 1.0f) {
+            minAliveKmh = gearMax * 0.16f;
+        }
+        bool highGearBog = (g_currentGear >= 2 && speedKmh < minAliveKmh && engRatio > 0.65f);
+
         if (launchStall || highGearBog) {
-            s_stallAccum += dt * (highGearBog ? 1.8f : 1.0f);
+            float stallRate = 1.0f;
+            if (g_currentGear >= 4) stallRate = 2.6f;      // 4th-6th stall almost instantly at 0 km/h
+            else if (g_currentGear == 3) stallRate = 1.8f;
+            else if (g_currentGear == 2) stallRate = 1.2f;
+
+            // Slight extra grace if slipping the clutch or feathering throttle in 2nd
+            if (engRatio < 0.90f) stallRate *= 0.6f;
+
+            s_stallAccum += dt * stallRate;
             if (s_stallAccum >= 0.35f) {
                 g_engineOn = false;
                 g_engineStalled = true;
                 s_stallAccum = 0.0f;
                 if (g_cfg.ffbEnabled) TriggerRumble(7500, 260);
-                LogMsg("Engine STALLED in gear %d (spd=%.1f thr=%.2f)", g_currentGear, speedKmh, g_telemetry.throttle);
+                LogMsg("Engine STALLED in gear %d (spd=%.1f minAlive=%.1f thr=%.2f clu=%.2f)",
+                       g_currentGear, speedKmh, minAliveKmh, g_telemetry.throttle, g_telemetry.clutch);
             }
         } else {
             s_stallAccum = std::max(0.0f, s_stallAccum - dt * 2.0f);
@@ -1208,8 +1236,8 @@ static void UpdateGearboxAndVehicle(void* veh) {
         s_stallAccum = 0.0f;
     }
 
+    // --- Torque / Gas scaled honestly by gear ratio & low-RPM bog ---
     float gas = g_telemetry.throttle;
-    static const float kAudioGasFloor[7] = { 0.0f, 1.00f, 0.96f, 0.90f, 0.85f, 0.80f, 0.76f };
     if (!g_engineOn || clutchPressed) {
         gas = 0.0f;
     } else if (g_cfg.gearboxEnabled) {
@@ -1218,19 +1246,27 @@ static void UpdateGearboxAndVehicle(void* veh) {
             if (g_cfg.neutralBlocksThrottle) gas = 0.0f;
         } else if (g_currentGear == -1) {
             if (speedKmh >= gearMax) { gas = 0.0f; hitLimit = true; }
-            else gas = -g_telemetry.throttle * std::max(0.65f, kReverseTorque * rpmTq);
+            else gas = -g_telemetry.throttle * kReverseTorque * rpmTq;
         } else if (g_currentGear >= 1 && g_currentGear <= 6) {
             if (speedKmh >= gearMax) { gas = 0.0f; hitLimit = true; }
             else {
-                float audioGas = g_telemetry.throttle * kAudioGasFloor[g_currentGear] * std::max(0.75f, rpmTq);
-                gas = std::clamp(audioGas, 0.0f, 1.0f);
-                // Smoothly scale real acceleration rate by gear ratio without stalling 3rd/4th
-                float targetAccelScale = std::max(0.82f, kGearTorque[g_currentGear] * rpmTq);
-                if (g_telemetry.throttle > 0.1f && speedKmh > 6.0f && targetAccelScale < 0.90f) {
-                    float drag = 1.0f - (0.90f - targetAccelScale) * 0.0005f * (dt * 60.0f);
-                    drag = std::clamp(drag, 0.992f, 1.0f);
-                    velPtr[0] *= drag;
-                    velPtr[1] *= drag;
+                // Real low-end bog when wheel speed is far below the gear's powerband
+                float gearSpeedRatio = (gearMax > 1.0f) ? std::clamp(speedKmh / gearMax, 0.0f, 1.0f) : 0.0f;
+                float bogScale = 1.0f;
+                if (g_currentGear >= 2 && gearSpeedRatio < 0.25f) {
+                    // Scales power down sharply in high gears at low speed (G6 at 0 km/h ~ 10-15% pull)
+                    float lowFloor = std::max(0.08f, 0.45f - 0.07f * g_currentGear);
+                    bogScale = lowFloor + (1.0f - lowFloor) * (gearSpeedRatio / 0.25f);
+                }
+
+                static const float kRealGearPull[7] = { 0.0f, 1.00f, 0.80f, 0.64f, 0.50f, 0.38f, 0.30f };
+                gas = std::clamp(g_telemetry.throttle * kRealGearPull[g_currentGear] * rpmTq * bogScale, 0.0f, 1.0f);
+
+                // Heavy lugging shudder / resistance if you force a high gear below its stall speed
+                if (g_currentGear >= 3 && gearSpeedRatio < 0.16f && g_telemetry.throttle > 0.1f) {
+                    float lugDrag = std::clamp(1.0f - 0.025f * (0.16f - gearSpeedRatio) / 0.16f * (dt * 60.0f), 0.96f, 1.0f);
+                    velPtr[0] *= lugDrag;
+                    velPtr[1] *= lugDrag;
                     vx = velPtr[0]; vy = velPtr[1];
                 }
             }

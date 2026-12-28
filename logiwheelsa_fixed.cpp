@@ -9,6 +9,7 @@
 //   - 2nd-gear startup allowed with throttle; 3rd-6th gear bog & stall on launch
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
 //   - Hardened in-car CPad stick zeroing across UpdatePads & CameraProcess + pause-exit guard
+//   - Disables camera lock during cutscenes
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -55,6 +56,8 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_EXIT_VEH_JUSTDOWN = 0x540120; // __thiscall bool(void*)
 
     static constexpr uintptr_t ADDR_THE_CAMERA        = 0xB6F028; // CCamera TheCamera
+    static constexpr uintptr_t ADDR_CAM_ACTIVE_IDX    = 0xB6F0B8; // CCamera.ActiveCam (uint8_t, 1.0 US)
+    static constexpr uintptr_t ADDR_CAM_WIDESCREEN    = 0xB6F994; // CCamera widescreen/fade flag (verify per build)
     static constexpr uintptr_t ADDR_CAM_RESTORE       = 0x50B930; // CCamera::Restore() __thiscall
     static constexpr uintptr_t ADDR_CAM_PROCESS       = 0x52B730; // CCamera::Process() __thiscall
 
@@ -116,6 +119,18 @@ namespace GTASA {
     static inline void RestoreCameraBehindVehicle() {
         reinterpret_cast<CamVoidFn_t>(ADDR_CAM_RESTORE)(reinterpret_cast<void*>(ADDR_THE_CAMERA));
     }
+    static inline bool IsCutsceneActive() {
+        __try {
+            uint8_t wide = *reinterpret_cast<uint8_t*>(ADDR_CAM_WIDESCREEN);
+            if (wide != 0) return true;
+            uint8_t activeCam = *reinterpret_cast<uint8_t*>(ADDR_CAM_ACTIVE_IDX);
+            // In normal gameplay CCamera.ActiveCam is typically 0 or 1; scripted/cutscene cams can shift
+            if (activeCam > 2) return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        return false;
+    }
     static inline IDirect3DDevice9* GetD3DDevice() {
         return *reinterpret_cast<IDirect3DDevice9**>(ADDR_D3D_DEVICE);
     }
@@ -157,6 +172,7 @@ namespace GTASA {
 struct WheelTelemetry {
     bool  deviceReady;
     bool  inVehicle;
+    bool  inCutscene;
     bool  engineOn;
     bool  engineStalled;
     bool  camLockActive;
@@ -1800,7 +1816,7 @@ static void DrawFilledCircle(IDirect3DDevice9* dev, float cx, float cy, float r,
 }
 
 static void RenderHUD(IDirect3DDevice9* dev) {
-    if (!g_cfg.hudEnabled || !g_telemetry.inVehicle) return;
+    if (!g_cfg.hudEnabled || !g_telemetry.inVehicle || g_telemetry.inCutscene) return;
     BuildSmoothFontAtlas(dev);
     BuildPoolBallTexture(dev);
 
@@ -2080,17 +2096,23 @@ static void PollWheel() {
     TryHookD3D9();
 
     bool pausedNow = GTASA::IsPausedOrInMenu();
+    bool cutsceneNow = GTASA::IsCutsceneActive();
     static bool s_wasPaused = false;
-    if (s_wasPaused && !pausedNow) {
+    static bool s_wasCutscene = false;
+
+    if ((s_wasPaused && !pausedNow) || (s_wasCutscene && !cutsceneNow)) {
         memset(g_prevButtons, 0, sizeof(g_prevButtons));
         g_prevCamLockKey = (GetAsyncKeyState(g_cfg.cameraLockToggleVK) & 0x8000) != 0;
         g_prevTestKey    = (GetAsyncKeyState(g_cfg.ffbTestHotkeyVK) & 0x8000) != 0;
         GTASA::ClearPadStickAxes(GTASA::GetPad0());
         if (g_wheel) g_wheel->Acquire();
-        LogMsg("Pause/menu exit: cleared stale pad stick axes & re-synced hotkeys (camLock=%s).",
-               g_camLockActive ? "ON" : "OFF");
+        LogMsg("Transition exit (pause=%d->%d, cutscene=%d->%d): cleared stale pad stick axes.",
+               s_wasPaused ? 1 : 0, pausedNow ? 1 : 0,
+               s_wasCutscene ? 1 : 0, cutsceneNow ? 1 : 0);
     }
     s_wasPaused = pausedNow;
+    s_wasCutscene = cutsceneNow;
+    g_telemetry.inCutscene = cutsceneNow;
 
     if (!g_wheel && !InitDirectInput()) return;
 
@@ -2149,7 +2171,7 @@ static void PollWheel() {
         }
         g_prevCamLockKey = camKeyDown;
     }
-    g_telemetry.camLockActive = g_camLockActive;
+    g_telemetry.camLockActive = g_camLockActive && !cutsceneNow;
 
     void* veh = GTASA::FindPlayerVehicle();
     bool isCar = GTASA::IsSupportedCar(veh);
@@ -2161,7 +2183,7 @@ static void PollWheel() {
         }
     }
 
-    g_telemetry.inVehicle = (veh != nullptr) && isCar && !pausedNow;
+    g_telemetry.inVehicle = (veh != nullptr) && isCar && !pausedNow && !cutsceneNow;
 
     UpdateGearboxAndVehicle(isCar ? veh : nullptr);
     UpdateFFB(g_telemetry.inVehicle, g_telemetry.speedKmh);
@@ -2221,7 +2243,7 @@ static void __cdecl Hook_UpdatePads() {
     if (pad0) {
         auto* sticks = reinterpret_cast<int16_t*>(pad0);
         void* rawVeh = GTASA::FindPlayerVehicle();
-        if (g_cfg.blockNativeJoystickAxes && !rawVeh && !GTASA::IsPausedOrInMenu()) {
+        if (g_cfg.blockNativeJoystickAxes && !rawVeh && !GTASA::IsPausedOrInMenu() && !GTASA::IsCutsceneActive()) {
             int16_t lx = 0, ly = 0;
             if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000))  lx -= 128;
             if ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000)) lx += 128;
@@ -2230,14 +2252,14 @@ static void __cdecl Hook_UpdatePads() {
             sticks[0] = lx;
             sticks[1] = ly;
         }
-        if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
+        if (g_camLockActive && g_telemetry.inVehicle && !g_telemetry.inCutscene && !GTASA::IsDriveByLookHeld()) {
             GTASA::ClearPadStickAxes(pad0);
         }
     }
 }
 
 static void __fastcall Hook_CameraProcess(void* thisPtr, void* /*edx*/) {
-    if (g_camLockActive && g_telemetry.inVehicle && !GTASA::IsDriveByLookHeld()) {
+    if (g_camLockActive && g_telemetry.inVehicle && !g_telemetry.inCutscene && !GTASA::IsDriveByLookHeld()) {
         GTASA::ClearPadStickAxes(GTASA::GetPad0());
         GTASA::RestoreCameraBehindVehicle();
     }

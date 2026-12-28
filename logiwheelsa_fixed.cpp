@@ -10,6 +10,7 @@
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
 //   - Hardened in-car CPad stick zeroing across UpdatePads & CameraProcess + pause-exit guard
 //   - Disables camera lock during cutscenes
+//   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -90,6 +91,12 @@ namespace GTASA {
     static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x46;     // char 'F', 'R', '4' at +0x76
     static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x47;     // char 'P', 'D', 'E' at +0x77
 
+    // CControllerState D-pad offsets inside CPad::NewState (1.0 US, int16_t)
+    static constexpr size_t    PAD_DPAD_UP            = 0x10;
+    static constexpr size_t    PAD_DPAD_DOWN          = 0x12;
+    static constexpr size_t    PAD_DPAD_LEFT          = 0x14;
+    static constexpr size_t    PAD_DPAD_RIGHT         = 0x16;
+
     static constexpr uint32_t VEHICLE_AUTOMOBILE      = 0;
     static constexpr uint32_t VEHICLE_MTRUCK          = 1;
 
@@ -108,6 +115,19 @@ namespace GTASA {
         sticks[2] = 0;
         sticks[3] = 0;
     }
+    static inline void SetPadDPad(void* pad0, bool up, bool left, bool down, bool right) {
+        if (!pad0) return;
+        auto* base = reinterpret_cast<uint8_t*>(pad0);
+        auto writeIf = [&](size_t off, bool active) {
+            if (!active) return;
+            auto* field = reinterpret_cast<int16_t*>(base + off);
+            if (*field < 255) *field = 255;
+        };
+        writeIf(PAD_DPAD_UP,    up);
+        writeIf(PAD_DPAD_LEFT,  left);
+        writeIf(PAD_DPAD_DOWN,  down);
+        writeIf(PAD_DPAD_RIGHT, right);
+    }
     static inline void* FindPlayerVehicle() {
         return reinterpret_cast<FindPlayerVeh_t>(ADDR_FIND_PLAYER_VEH)(-1, false);
     }
@@ -124,7 +144,6 @@ namespace GTASA {
             uint8_t wide = *reinterpret_cast<uint8_t*>(ADDR_CAM_WIDESCREEN);
             if (wide != 0) return true;
             uint8_t activeCam = *reinterpret_cast<uint8_t*>(ADDR_CAM_ACTIVE_IDX);
-            // In normal gameplay CCamera.ActiveCam is typically 0 or 1; scripted/cutscene cams can shift
             if (activeCam > 2) return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -198,7 +217,7 @@ struct WheelTelemetry {
     float boostNorm;
     float brakeTempC;
     float brakeHeatNorm;
-    float wheelTempNorm[4]; // Mirrored from unified brakeHeatNorm
+    float wheelTempNorm[4];
     bool  brakesMelting;
     float aeroDownforce;
     float aeroDrag;
@@ -252,6 +271,14 @@ struct Config {
     int btnEnterExit                  = -1;
     int btnHydraulics                 = 1;
     int btnCamera                     = -1;
+
+    // G27 D-pad hydraulic hop buttons: 16=Up, 17=Left, 18=Down, 19=Right
+    bool hopEnabled                   = true;
+    int  btnHopUp                     = 16;
+    int  btnHopLeft                   = 17;
+    int  btnHopDown                   = 18;
+    int  btnHopRight                  = 19;
+    int  hopPulseMs                   = 140;
 
     bool  gearboxEnabled              = true;
     bool  directVehicleWrite          = true;
@@ -413,6 +440,13 @@ static void LoadConfig() {
     g_cfg.btnHydraulics         = ParseButtonToken(ReadIniStr("Buttons", "Hydraulics", "1"), 1);
     g_cfg.btnCamera             = ParseButtonToken(ReadIniStr("Buttons", "Camera", "NONE"), -1);
 
+    g_cfg.hopEnabled            = ReadIniBool("Hydraulics", "HopEnabled", true);
+    g_cfg.btnHopUp              = ReadIniInt("Hydraulics", "HopUpButton", 16);
+    g_cfg.btnHopLeft            = ReadIniInt("Hydraulics", "HopLeftButton", 17);
+    g_cfg.btnHopDown            = ReadIniInt("Hydraulics", "HopDownButton", 18);
+    g_cfg.btnHopRight           = ReadIniInt("Hydraulics", "HopRightButton", 19);
+    g_cfg.hopPulseMs            = std::clamp(ReadIniInt("Hydraulics", "HopPulseMs", 140), 40, 500);
+
     g_cfg.gearboxEnabled        = ReadIniBool("Gearbox", "Enabled", true);
     g_cfg.directVehicleWrite    = ReadIniBool("Gearbox", "DirectVehicleWrite", true);
     g_cfg.neutralBlocksThrottle = ReadIniBool("Gearbox", "NeutralBlocksThrottle", true);
@@ -503,6 +537,12 @@ static bool                 g_ffbTestRunning = false;
 static DWORD                g_ffbTestStart   = 0;
 static bool                 g_prevTestKey    = false;
 static bool                 g_prevCamLockKey = false;
+
+// Hydraulic hop pulse state (16=Up, 17=Left, 18=Down, 19=Right)
+static DWORD                g_hopUntilUp     = 0;
+static DWORD                g_hopUntilLeft   = 0;
+static DWORD                g_hopUntilDown   = 0;
+static DWORD                g_hopUntilRight  = 0;
 
 static void ReleaseFFB() {
     if (g_fxSpring)   { g_fxSpring->Release();   g_fxSpring   = nullptr; }
@@ -852,7 +892,6 @@ static float EngineTorqueCurve(float rpmNorm) {
     return std::max(0.84f, 1.00f - (rpmNorm - 0.92f) / 0.08f * 0.16f);
 }
 
-// Unified single-value brake thermal state
 static float g_brakeTempC      = 35.0f;
 static uint32_t g_carValue     = 20000;
 static float g_carBrakeBias    = 0.55f;
@@ -2185,6 +2224,18 @@ static void PollWheel() {
 
     g_telemetry.inVehicle = (veh != nullptr) && isCar && !pausedNow && !cutsceneNow;
 
+    // G27 D-pad hydraulic hop pulses (16=Up, 17=Left, 18=Down, 19=Right)
+    DWORD now = GetTickCount();
+    if (g_telemetry.inVehicle && g_cfg.hopEnabled) {
+        DWORD pulseEnd = now + static_cast<DWORD>(g_cfg.hopPulseMs);
+        if (IsButtonJustPressed(g_cfg.btnHopUp))    { g_hopUntilUp    = pulseEnd; LogMsg("HOP UP (btn %d)", g_cfg.btnHopUp); }
+        if (IsButtonJustPressed(g_cfg.btnHopLeft))  { g_hopUntilLeft  = pulseEnd; LogMsg("HOP LEFT (btn %d)", g_cfg.btnHopLeft); }
+        if (IsButtonJustPressed(g_cfg.btnHopDown))  { g_hopUntilDown  = pulseEnd; LogMsg("HOP DOWN (btn %d)", g_cfg.btnHopDown); }
+        if (IsButtonJustPressed(g_cfg.btnHopRight)) { g_hopUntilRight = pulseEnd; LogMsg("HOP RIGHT (btn %d)", g_cfg.btnHopRight); }
+    } else {
+        g_hopUntilUp = g_hopUntilLeft = g_hopUntilDown = g_hopUntilRight = 0;
+    }
+
     UpdateGearboxAndVehicle(isCar ? veh : nullptr);
     UpdateFFB(g_telemetry.inVehicle, g_telemetry.speedKmh);
 
@@ -2199,7 +2250,6 @@ static void PollWheel() {
         }
     }
 
-    DWORD now = GetTickCount();
     if (g_cfg.logAxes && (now - g_lastAxisLog >= static_cast<DWORD>(g_cfg.logAxesIntervalMs))) {
         g_lastAxisLog = now;
         std::string pressed;
@@ -2251,6 +2301,14 @@ static void __cdecl Hook_UpdatePads() {
             if ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000))  ly += 128;
             sticks[0] = lx;
             sticks[1] = ly;
+        }
+        if (g_telemetry.inVehicle && g_cfg.hopEnabled) {
+            DWORD now = GetTickCount();
+            bool hopUp    = IsButtonDown(g_cfg.btnHopUp)    || (now < g_hopUntilUp);
+            bool hopLeft  = IsButtonDown(g_cfg.btnHopLeft)  || (now < g_hopUntilLeft);
+            bool hopDown  = IsButtonDown(g_cfg.btnHopDown)  || (now < g_hopUntilDown);
+            bool hopRight = IsButtonDown(g_cfg.btnHopRight) || (now < g_hopUntilRight);
+            GTASA::SetPadDPad(pad0, hopUp, hopLeft, hopDown, hopRight);
         }
         if (g_camLockActive && g_telemetry.inVehicle && !g_telemetry.inCutscene && !GTASA::IsDriveByLookHeld()) {
             GTASA::ClearPadStickAxes(pad0);
@@ -2360,7 +2418,7 @@ static void InstallHooks() {
     addHook(GTASA::ADDR_HANDBRAKE,         reinterpret_cast<LPVOID>(&Hook_GetHandBrake),        reinterpret_cast<LPVOID*>(&orig_GetHandBrake),       "CPad::GetHandBrake");
     addHook(GTASA::ADDR_HORN,              reinterpret_cast<LPVOID>(&Hook_GetHorn),             reinterpret_cast<LPVOID*>(&orig_GetHorn),            "CPad::GetHorn");
     addHook(GTASA::ADDR_HORN_JUST_DOWN,    reinterpret_cast<LPVOID>(&Hook_HornJustDown),        reinterpret_cast<LPVOID*>(&orig_HornJustDown),       "CPad::HornJustDown");
-    addHook(GTASA::ADDR_EXIT_VEH,          reinterpret_cast<LPVOID>(&Hook_GetExitVehicle),      reinterpret_cast<LPVOID*>(&orig_GetExitVehicle),     "CPad::GetExitVehicle");
+    addHook(GTASA::ADDR_EXIT_VEH,          reinterpret_cast<LPVOID>(&Hook_GetExitVehicle),      reinterpret_cast<LPVOID*>(&orig_GetExitVehicle),     "CPad::ExitVehicle");
     addHook(GTASA::ADDR_EXIT_VEH_JUSTDOWN, reinterpret_cast<LPVOID>(&Hook_ExitVehicleJustDown), reinterpret_cast<LPVOID*>(&orig_ExitVehicleJustDown),"CPad::ExitVehicleJustDown");
 
     MH_EnableHook(MH_ALL_HOOKS);
@@ -2378,7 +2436,7 @@ static DWORD WINAPI InitThread(LPVOID hMod) {
     g_logPath = dir + "LogiWheelSA.log";
 
     LoadConfig();
-    LogMsg("=== LogiWheelSA (Twin Analog Dials + Real RPM + Hard CamLock + SurfaceFFB) starting ===");
+    LogMsg("=== LogiWheelSA (Twin Analog Dials + Real RPM + Hard CamLock + SurfaceFFB + G27 Hop) starting ===");
     LogMsg("INI: %s", g_iniPath.c_str());
 
     if (!g_cfg.enabled) { LogMsg("Disabled via INI."); return 0; }

@@ -10,8 +10,8 @@
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
 //   - Pedals & steering are NEVER read unless CJ is inside a supported car
 //   - Blocked native WinMM joystick polling (joyGetPosEx / joyGetPos) so gas pedal won't move CJ on foot
-//   - Overrode on-foot CPad analog sticks with WASD only (prevents DirectInput pedals walking CJ backwards)
-//   - Camera locked behind car while driving (automatically unlocked in cutscenes)
+//   - Cleared PCTempJoyState (+0x90) & overrode on-foot CPad analog sticks with WASD only
+//   - CameraLock defaulted to false and fixed mode 53 (AIMWEAPON) -> 18 (BEHINDCAR)
 //   - While driving, allows Arrow keys, Y, N, Numpad, NumLock, and ESC; blocks all other keyboard inputs via WndProc + CPad clear
 //   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
 //   - FFB debug test hotkey default set to F8 (VK_F8)
@@ -175,6 +175,9 @@ namespace GTASA {
         if (!pad0 || IsPausedOrInMenu()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
 
+        // Clear joystick temp state so G27 DirectInput axes cannot leak into movement
+        memset(base + 0x90, 0, 0x30); // CPad::PCTempJoyState
+
         int16_t lx = 0;
         int16_t ly = 0;
         if (IsKeyDownVK('A')) lx -= 128;
@@ -186,6 +189,12 @@ namespace GTASA {
         *reinterpret_cast<int16_t*>(base + PAD_LEFT_STICK_Y)  = ly;
         *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X) = 0;
         *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y) = 0;
+
+        // Also clear OldState stick axes so edge/delta checks stay clean
+        *reinterpret_cast<int16_t*>(base + 0x30 + PAD_LEFT_STICK_X)  = lx;
+        *reinterpret_cast<int16_t*>(base + 0x30 + PAD_LEFT_STICK_Y)  = ly;
+        *reinterpret_cast<int16_t*>(base + 0x30 + PAD_RIGHT_STICK_X) = 0;
+        *reinterpret_cast<int16_t*>(base + 0x30 + PAD_RIGHT_STICK_Y) = 0;
     }
     static inline void* FindPlayerVehicle() {
         return reinterpret_cast<FindPlayerVeh_t>(ADDR_FIND_PLAYER_VEH)(-1, false);
@@ -313,7 +322,7 @@ struct Config {
     int  btnHopRight                  = 19;
     int  hopPulseMs                   = 140;
 
-    bool  cameraLock                  = true;
+    bool  cameraLock                  = false;
 
     bool  gearboxEnabled              = true;
     bool  directVehicleWrite          = true;
@@ -477,7 +486,7 @@ static void LoadConfig() {
     g_cfg.btnHopRight           = ReadIniInt("Hydraulics", "HopRightButton", 19);
     g_cfg.hopPulseMs            = std::clamp(ReadIniInt("Hydraulics", "HopPulseMs", 140), 40, 500);
 
-    g_cfg.cameraLock            = ReadIniBool("Camera", "LockBehindCar", true);
+    g_cfg.cameraLock            = ReadIniBool("Camera", "LockBehindCar", false);
 
     g_cfg.gearboxEnabled        = ReadIniBool("Gearbox", "Enabled", true);
     g_cfg.directVehicleWrite    = ReadIniBool("Gearbox", "DirectVehicleWrite", true);
@@ -768,8 +777,11 @@ static void ApplyVehicleCameraLock(void* veh) {
         if (activeIdx > 1) activeIdx = 0;
 
         uintptr_t activeCam = camBase + 0x174 + (static_cast<uintptr_t>(activeIdx) * 0x238);
-        *reinterpret_cast<uint16_t*>(activeCam + 0x0C) = 53; // behind-car mode
-        *reinterpret_cast<float*>(activeCam + 0x3C)    = targetYaw;
+        uint16_t curMode = *reinterpret_cast<uint16_t*>(activeCam + 0x0C);
+        if (curMode == 53) {
+            *reinterpret_cast<uint16_t*>(activeCam + 0x0C) = 18; // rescue from MODE_AIMWEAPON to MODE_BEHINDCAR
+        }
+        *reinterpret_cast<float*>(activeCam + 0x3C) = targetYaw;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }

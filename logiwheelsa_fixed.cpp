@@ -9,8 +9,9 @@
 //   - 2nd-gear startup allowed with throttle; 3rd-6th gear bog & stall on launch
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
 //   - Pedals & steering are NEVER read unless CJ is inside a supported car
+//   - Blocked native WinMM joystick polling (joyGetPosEx / joyGetPos) so gas pedal won't move CJ on foot
 //   - Camera locked behind car while driving (automatically unlocked in cutscenes)
-//   - While driving, allows Arrow keys, Y, N, and Numpad keys; negates other inputs
+//   - While driving, allows Arrow keys, Y, N, Numpad, NumLock, and ESC; blocks all other keyboard inputs via WndProc + CPad clear
 //   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
 // ============================================================================
 
@@ -20,6 +21,7 @@
 
 #include <windows.h>
 #include <dinput.h>
+#include <mmsystem.h>
 #include <d3d9.h>
 #include <MinHook.h>
 
@@ -126,6 +128,14 @@ namespace GTASA {
     static inline bool IsKeyDownVK(int vk) {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
+    static inline bool IsAllowedDrivingVK(WPARAM vk) {
+        if (vk == 'Y' || vk == 'N') return true;
+        if (vk == VK_LEFT || vk == VK_UP || vk == VK_RIGHT || vk == VK_DOWN) return true;
+        if (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) return true; // Numpad 0-9, *, +, -, ., /
+        if (vk == VK_NUMLOCK) return true;
+        if (vk == VK_ESCAPE) return true; // Remove if you also want pause blocked
+        return false;
+    }
     static inline bool IsAllowedDrivingKeyDown() {
         if (IsKeyDownVK('Y') || IsKeyDownVK('N')) return true;
         if (IsKeyDownVK(VK_LEFT) || IsKeyDownVK(VK_UP) ||
@@ -150,7 +160,6 @@ namespace GTASA {
     }
     static inline void ClearPadDrivingInputs(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
-        if (IsAllowedDrivingKeyDown() || IsMissionPromptActive()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
         memset(base, 0, 0x30);
     }
@@ -2148,11 +2157,54 @@ static void TryHookD3D9() {
 }
 
 // ============================================================================
+// WndProc Keyboard Filter (blocks all keys except Y, N, Arrows, Numpad, ESC while driving)
+// ============================================================================
+static WNDPROC orig_WndProc = nullptr;
+static HWND    g_hookedHwnd = nullptr;
+
+static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_cfg.enabled && g_cfg.blockKeyboardWhileDriving &&
+        g_telemetry.inVehicle && !GTASA::IsPausedOrInMenu()) {
+        switch (msg) {
+            case WM_KEYDOWN:
+            case WM_KEYUP:
+            case WM_SYSKEYDOWN:
+            case WM_SYSKEYUP:
+                if (!GTASA::IsAllowedDrivingVK(wp)) return 0;
+                break;
+            case WM_CHAR:
+            case WM_SYSCHAR:
+                if (wp != 'y' && wp != 'Y' && wp != 'n' && wp != 'N' &&
+                    wp != 27 && !(wp >= '0' && wp <= '9') &&
+                    wp != '+' && wp != '-' && wp != '*' && wp != '/' && wp != '.') {
+                    return 0;
+                }
+                break;
+        }
+    }
+    return CallWindowProcA(orig_WndProc, hwnd, msg, wp, lp);
+}
+
+static void TryHookWndProc() {
+    if (orig_WndProc) return;
+    HWND hwnd = GTASA::GetGameHwnd();
+    if (!hwnd || !IsWindow(hwnd)) return;
+    orig_WndProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hook_WndProc))
+    );
+    if (orig_WndProc) {
+        g_hookedHwnd = hwnd;
+        LogMsg("Hooked game WndProc @ %p (keyboard filter active in cars).", hwnd);
+    }
+}
+
+// ============================================================================
 // Wheel Polling
 // ============================================================================
 static void PollWheel() {
     if (!g_cfg.enabled) return;
     TryHookD3D9();
+    TryHookWndProc();
 
     bool pausedNow = GTASA::IsPausedOrInMenu();
     static bool s_wasPaused = false;
@@ -2277,19 +2329,33 @@ static void PollWheel() {
 // ============================================================================
 // MinHook Detours
 // ============================================================================
-using UpdatePads_t = void    (__cdecl*)();
-using PadAxisFn_t  = int16_t (__thiscall*)(void* thisPtr);
-using PadBoolFn_t  = bool    (__thiscall*)(void* thisPtr);
+using UpdatePads_t  = void     (__cdecl*)();
+using PadAxisFn_t   = int16_t  (__thiscall*)(void* thisPtr);
+using PadBoolFn_t   = bool     (__thiscall*)(void* thisPtr);
+using joyGetPosEx_t = MMRESULT (WINAPI*)(UINT uJoyID, LPJOYINFOEX pji);
+using joyGetPos_t   = MMRESULT (WINAPI*)(UINT uJoyID, LPJOYINFO pji);
 
-static UpdatePads_t orig_UpdatePads          = nullptr;
-static PadAxisFn_t  orig_GetSteeringLR       = nullptr;
-static PadAxisFn_t  orig_GetAccelerate       = nullptr;
-static PadAxisFn_t  orig_GetBrake            = nullptr;
-static PadAxisFn_t  orig_GetHandBrake        = nullptr;
-static PadAxisFn_t  orig_GetHorn             = nullptr;
-static PadBoolFn_t  orig_HornJustDown        = nullptr;
-static PadBoolFn_t  orig_GetExitVehicle      = nullptr;
-static PadBoolFn_t  orig_ExitVehicleJustDown = nullptr;
+static UpdatePads_t  orig_UpdatePads          = nullptr;
+static PadAxisFn_t   orig_GetSteeringLR       = nullptr;
+static PadAxisFn_t   orig_GetAccelerate       = nullptr;
+static PadAxisFn_t   orig_GetBrake            = nullptr;
+static PadAxisFn_t   orig_GetHandBrake        = nullptr;
+static PadAxisFn_t   orig_GetHorn             = nullptr;
+static PadBoolFn_t   orig_HornJustDown        = nullptr;
+static PadBoolFn_t   orig_GetExitVehicle      = nullptr;
+static PadBoolFn_t   orig_ExitVehicleJustDown = nullptr;
+static joyGetPosEx_t orig_joyGetPosEx         = nullptr;
+static joyGetPos_t   orig_joyGetPos           = nullptr;
+
+static MMRESULT WINAPI Hook_joyGetPosEx(UINT uJoyID, LPJOYINFOEX pji) {
+    if (g_cfg.enabled) return JOYERR_UNPLUGGED;
+    return orig_joyGetPosEx(uJoyID, pji);
+}
+
+static MMRESULT WINAPI Hook_joyGetPos(UINT uJoyID, LPJOYINFO pji) {
+    if (g_cfg.enabled) return JOYERR_UNPLUGGED;
+    return orig_joyGetPos(uJoyID, pji);
+}
 
 static void __cdecl Hook_UpdatePads() {
     orig_UpdatePads();
@@ -2315,7 +2381,6 @@ static void __cdecl Hook_UpdatePads() {
 
 static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsAllowedDrivingKeyDown()) return 0;
         return static_cast<int16_t>(g_telemetry.steer * 128.0f);
     }
     return orig_GetSteeringLR(thisPtr);
@@ -2323,7 +2388,6 @@ static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
 
 static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsAllowedDrivingKeyDown()) return 0;
         float fwdGas = (g_telemetry.appliedGas > 0.0f) ? g_telemetry.appliedGas : 0.0f;
         return static_cast<int16_t>(fwdGas * 255.0f);
     }
@@ -2332,7 +2396,6 @@ static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
 
 static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsAllowedDrivingKeyDown()) return 0;
         float brk = g_telemetry.appliedBrake;
         if (g_telemetry.appliedGas < 0.0f) brk = std::max(brk, -g_telemetry.appliedGas);
         return static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
@@ -2411,6 +2474,17 @@ static void InstallHooks() {
     addHook(GTASA::ADDR_EXIT_VEH,          reinterpret_cast<LPVOID>(&Hook_GetExitVehicle),      reinterpret_cast<LPVOID*>(&orig_GetExitVehicle),     "CPad::GetExitVehicle");
     addHook(GTASA::ADDR_EXIT_VEH_JUSTDOWN, reinterpret_cast<LPVOID>(&Hook_ExitVehicleJustDown), reinterpret_cast<LPVOID*>(&orig_ExitVehicleJustDown),"CPad::ExitVehicleJustDown");
 
+    if (MH_CreateHookApi(L"winmm.dll", "joyGetPosEx",
+                         reinterpret_cast<LPVOID>(&Hook_joyGetPosEx),
+                         reinterpret_cast<LPVOID*>(&orig_joyGetPosEx)) == MH_OK) {
+        LogMsg("Hooked winmm!joyGetPosEx (blocked native joystick polling)");
+    }
+    if (MH_CreateHookApi(L"winmm.dll", "joyGetPos",
+                         reinterpret_cast<LPVOID>(&Hook_joyGetPos),
+                         reinterpret_cast<LPVOID*>(&orig_joyGetPos)) == MH_OK) {
+        LogMsg("Hooked winmm!joyGetPos (blocked native joystick polling)");
+    }
+
     MH_EnableHook(MH_ALL_HOOKS);
 }
 
@@ -2442,6 +2516,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         CreateThread(nullptr, 0, InitThread, hModule, 0, nullptr);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         RestoreOriginalTraction();
+        if (orig_WndProc && g_hookedHwnd && IsWindow(g_hookedHwnd)) {
+            SetWindowLongPtrA(g_hookedHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_WndProc));
+            orig_WndProc = nullptr;
+            g_hookedHwnd = nullptr;
+        }
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
         if (g_fontTex)     { g_fontTex->Release();     g_fontTex     = nullptr; }

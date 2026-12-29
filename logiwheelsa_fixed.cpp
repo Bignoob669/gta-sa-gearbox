@@ -8,7 +8,8 @@
 //   - Simplified brakes into 1 unified heat/fade/melt value (g_brakeTempC)
 //   - 2nd-gear startup allowed with throttle; 3rd-6th gear bog & stall on launch
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
-//   - Removed all camera lock/override settings and hooks from C++
+//   - Pedals & steering are NEVER read unless CJ is inside a supported car
+//   - Camera locked behind car while driving (automatically unlocked in cutscenes)
 //   - While driving, allows Arrow keys, Y, N, and Numpad keys; negates other inputs
 //   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
 // ============================================================================
@@ -63,6 +64,8 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_USER_PAUSED       = 0xB7CB49;
     static constexpr uintptr_t ADDR_MENU_ACTIVE       = 0xBA67A4;
     static constexpr uintptr_t ADDR_CODE_ON_MISSION   = 0xA49FC4; // CTheScripts::bPlayerIsOnAMission (1.0 US)
+    static constexpr uintptr_t ADDR_CUTSCENE_RUNNING  = 0xB5F851; // CCutsceneMgr::ms_running (1.0 US)
+    static constexpr uintptr_t ADDR_THE_CAMERA        = 0xB6F028; // TheCamera (1.0 US)
 
     static constexpr uintptr_t VEH_MATRIX_PTR         = 0x14;
     static constexpr uintptr_t VEH_MOVE_SPEED         = 0x44;
@@ -106,6 +109,13 @@ namespace GTASA {
                (*reinterpret_cast<uint8_t*>(ADDR_USER_PAUSED) != 0) ||
                (*reinterpret_cast<uint8_t*>(ADDR_MENU_ACTIVE) != 0);
     }
+    static inline bool IsCutsceneRunning() {
+        __try {
+            return *reinterpret_cast<uint8_t*>(ADDR_CUTSCENE_RUNNING) != 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
     static inline bool IsMissionPromptActive() {
         __try {
             return *reinterpret_cast<uint8_t*>(ADDR_CODE_ON_MISSION) != 0;
@@ -140,8 +150,6 @@ namespace GTASA {
     }
     static inline void ClearPadDrivingInputs(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
-        // Preserve allowed driving keys (Arrows, Y, N, Numpad) & mission prompts;
-        // zero all other CControllerState axes/buttons at CPad+0x00 (0x30 bytes).
         if (IsAllowedDrivingKeyDown() || IsMissionPromptActive()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
         memset(base, 0, 0x30);
@@ -271,6 +279,8 @@ struct Config {
     int  btnHopDown                   = 18;
     int  btnHopRight                  = 19;
     int  hopPulseMs                   = 140;
+
+    bool  cameraLock                  = true;
 
     bool  gearboxEnabled              = true;
     bool  directVehicleWrite          = true;
@@ -433,6 +443,8 @@ static void LoadConfig() {
     g_cfg.btnHopDown            = ReadIniInt("Hydraulics", "HopDownButton", 18);
     g_cfg.btnHopRight           = ReadIniInt("Hydraulics", "HopRightButton", 19);
     g_cfg.hopPulseMs            = std::clamp(ReadIniInt("Hydraulics", "HopPulseMs", 140), 40, 500);
+
+    g_cfg.cameraLock            = ReadIniBool("Camera", "LockBehindCar", true);
 
     g_cfg.gearboxEnabled        = ReadIniBool("Gearbox", "Enabled", true);
     g_cfg.directVehicleWrite    = ReadIniBool("Gearbox", "DirectVehicleWrite", true);
@@ -701,6 +713,32 @@ static bool IsButtonJustPressed(int idx) {
     return (idx >= 0 && idx < 128) &&
            ((g_state.rgbButtons[idx] & 0x80) != 0) &&
            ((g_prevButtons[idx] & 0x80) == 0);
+}
+
+// ============================================================================
+// Camera Lock (Behind Car, Automatically Disabled in Cutscenes)
+// ============================================================================
+static void ApplyVehicleCameraLock(void* veh) {
+    if (!veh || !g_cfg.cameraLock) return;
+    if (GTASA::IsPausedOrInMenu() || GTASA::IsCutsceneRunning()) return;
+
+    __try {
+        uintptr_t matPtr = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(veh) + GTASA::VEH_MATRIX_PTR);
+        if (!matPtr || matPtr < 0x10000) return;
+
+        float fx = *reinterpret_cast<float*>(matPtr + 0x10);
+        float fy = *reinterpret_cast<float*>(matPtr + 0x14);
+        float targetYaw = atan2f(-fx, fy);
+
+        uintptr_t camBase = GTASA::ADDR_THE_CAMERA;
+        uint8_t activeIdx = *reinterpret_cast<uint8_t*>(camBase + 0x59);
+        if (activeIdx > 1) activeIdx = 0;
+
+        uintptr_t activeCam = camBase + 0x174 + (static_cast<uintptr_t>(activeIdx) * 0x238);
+        *reinterpret_cast<uint16_t*>(activeCam + 0x0C) = 53; // behind-car mode
+        *reinterpret_cast<float*>(activeCam + 0x3C)    = targetYaw;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 // ============================================================================
@@ -2154,27 +2192,11 @@ static void PollWheel() {
         g_state.rglSlider[1] = s_lastS1;
     } else {
         s_lastX = g_state.lX;
-        s_lastY = g_state.lY;
-        s_lastRz = g_state.lRz;
+        s_lastY = s_lastY;
+        s_lastRz = s_lastRz;
         s_lastS1 = g_state.rglSlider[1];
         s_hasValidAxisSample = true;
     }
-
-    g_telemetry.steer = NormalizeSteering();
-
-    if (g_cfg.combinedPedals) {
-        float raw = std::clamp(static_cast<float>(GetRawAxis(g_cfg.throttleAxis)) / 32767.0f, -1.0f, 1.0f);
-        if (g_cfg.invertThrottle) raw = -raw;
-        g_telemetry.throttle = (raw > g_cfg.pedalDeadzone) ? (raw - g_cfg.pedalDeadzone) / (1.0f - g_cfg.pedalDeadzone) : 0.0f;
-        g_telemetry.brake    = (raw < -g_cfg.pedalDeadzone) ? (-raw - g_cfg.pedalDeadzone) / (1.0f - g_cfg.pedalDeadzone) : 0.0f;
-    } else {
-        g_telemetry.throttle = NormalizePedal(g_cfg.throttleAxis, g_cfg.invertThrottle, g_cfg.pedalDeadzone, g_cfg.throttleGamma);
-        g_telemetry.brake    = NormalizePedal(g_cfg.brakeAxis,    g_cfg.invertBrake,    g_cfg.pedalDeadzone, g_cfg.brakeGamma);
-    }
-
-    g_telemetry.clutch = g_cfg.clutchEnabled
-        ? NormalizePedal(g_cfg.clutchAxis, g_cfg.invertClutch, g_cfg.clutchDeadzone, 1.0f)
-        : 0.0f;
 
     void* veh = GTASA::FindPlayerVehicle();
     bool isCar = GTASA::IsSupportedCar(veh);
@@ -2187,6 +2209,30 @@ static void PollWheel() {
     }
 
     g_telemetry.inVehicle = (veh != nullptr) && isCar && !pausedNow;
+
+    // Only read steering & pedals when CJ is inside a supported car
+    if (g_telemetry.inVehicle) {
+        g_telemetry.steer = NormalizeSteering();
+
+        if (g_cfg.combinedPedals) {
+            float raw = std::clamp(static_cast<float>(GetRawAxis(g_cfg.throttleAxis)) / 32767.0f, -1.0f, 1.0f);
+            if (g_cfg.invertThrottle) raw = -raw;
+            g_telemetry.throttle = (raw > g_cfg.pedalDeadzone) ? (raw - g_cfg.pedalDeadzone) / (1.0f - g_cfg.pedalDeadzone) : 0.0f;
+            g_telemetry.brake    = (raw < -g_cfg.pedalDeadzone) ? (-raw - g_cfg.pedalDeadzone) / (1.0f - g_cfg.pedalDeadzone) : 0.0f;
+        } else {
+            g_telemetry.throttle = NormalizePedal(g_cfg.throttleAxis, g_cfg.invertThrottle, g_cfg.pedalDeadzone, g_cfg.throttleGamma);
+            g_telemetry.brake    = NormalizePedal(g_cfg.brakeAxis,    g_cfg.invertBrake,    g_cfg.pedalDeadzone, g_cfg.brakeGamma);
+        }
+
+        g_telemetry.clutch = g_cfg.clutchEnabled
+            ? NormalizePedal(g_cfg.clutchAxis, g_cfg.invertClutch, g_cfg.clutchDeadzone, 1.0f)
+            : 0.0f;
+    } else {
+        g_telemetry.steer    = 0.0f;
+        g_telemetry.throttle = 0.0f;
+        g_telemetry.brake    = 0.0f;
+        g_telemetry.clutch   = 0.0f;
+    }
 
     // G27 D-pad hydraulic hop pulses (16=Up, 17=Left, 18=Down, 19=Right)
     DWORD now = GetTickCount();
@@ -2201,6 +2247,9 @@ static void PollWheel() {
     }
 
     UpdateGearboxAndVehicle(isCar ? veh : nullptr);
+    if (g_telemetry.inVehicle) {
+        ApplyVehicleCameraLock(veh);
+    }
     UpdateFFB(g_telemetry.inVehicle, g_telemetry.speedKmh);
 
     if (g_cfg.logButtonEvents) {
@@ -2377,7 +2426,7 @@ static DWORD WINAPI InitThread(LPVOID hMod) {
     g_logPath = dir + "LogiWheelSA.log";
 
     LoadConfig();
-    LogMsg("=== LogiWheelSA (Twin Analog Dials + Real RPM + SurfaceFFB + G27 Hop) starting ===");
+    LogMsg("=== LogiWheelSA (Twin Analog Dials + Real RPM + SurfaceFFB + G27 Hop + CamLock) starting ===");
     LogMsg("INI: %s", g_iniPath.c_str());
 
     if (!g_cfg.enabled) { LogMsg("Disabled via INI."); return 0; }

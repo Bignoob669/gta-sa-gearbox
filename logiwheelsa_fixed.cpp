@@ -9,7 +9,7 @@
 //   - 2nd-gear startup allowed with throttle; 3rd-6th gear bog & stall on launch
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
 //   - Removed all camera lock/override settings and hooks from C++
-//   - While driving, blocks keyboard/pad driving/action inputs except Y and N
+//   - While driving, allows Arrow keys, Y, N, and Numpad keys; negates other inputs
 //   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
 // ============================================================================
 
@@ -113,9 +113,17 @@ namespace GTASA {
             return false;
         }
     }
-    static inline bool IsYNKeyDown() {
-        return ((GetAsyncKeyState('Y') & 0x8000) != 0) ||
-               ((GetAsyncKeyState('N') & 0x8000) != 0);
+    static inline bool IsKeyDownVK(int vk) {
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    static inline bool IsAllowedDrivingKeyDown() {
+        if (IsKeyDownVK('Y') || IsKeyDownVK('N')) return true;
+        if (IsKeyDownVK(VK_LEFT) || IsKeyDownVK(VK_UP) ||
+            IsKeyDownVK(VK_RIGHT) || IsKeyDownVK(VK_DOWN)) return true;
+        for (int vk = VK_NUMPAD0; vk <= VK_DIVIDE; ++vk) {
+            if (IsKeyDownVK(vk)) return true;
+        }
+        return false;
     }
     static inline void SetPadDPad(void* pad0, bool up, bool left, bool down, bool right) {
         if (!pad0 || IsPausedOrInMenu()) return;
@@ -132,10 +140,10 @@ namespace GTASA {
     }
     static inline void ClearPadDrivingInputs(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
-        // Preserve Y/N mission/gang prompts while zeroing CPad::NewState controller axes/buttons
-        if (IsYNKeyDown() || IsMissionPromptActive()) return;
+        // Preserve allowed driving keys (Arrows, Y, N, Numpad) & mission prompts;
+        // zero all other CControllerState axes/buttons at CPad+0x00 (0x30 bytes).
+        if (IsAllowedDrivingKeyDown() || IsMissionPromptActive()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
-        // CControllerState is 0x30 bytes at offset 0 of CPad
         memset(base, 0, 0x30);
     }
     static inline void* FindPlayerVehicle() {
@@ -2258,7 +2266,7 @@ static void __cdecl Hook_UpdatePads() {
 
 static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsYNKeyDown()) return 0;
+        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsAllowedDrivingKeyDown()) return 0;
         return static_cast<int16_t>(g_telemetry.steer * 128.0f);
     }
     return orig_GetSteeringLR(thisPtr);
@@ -2266,7 +2274,7 @@ static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
 
 static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsYNKeyDown()) return 0;
+        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsAllowedDrivingKeyDown()) return 0;
         float fwdGas = (g_telemetry.appliedGas > 0.0f) ? g_telemetry.appliedGas : 0.0f;
         return static_cast<int16_t>(fwdGas * 255.0f);
     }
@@ -2275,7 +2283,7 @@ static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
 
 static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsYNKeyDown()) return 0;
+        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsAllowedDrivingKeyDown()) return 0;
         float brk = g_telemetry.appliedBrake;
         if (g_telemetry.appliedGas < 0.0f) brk = std::max(brk, -g_telemetry.appliedGas);
         return static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);

@@ -10,9 +10,11 @@
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
 //   - Pedals & steering are NEVER read unless CJ is inside a supported car
 //   - Blocked native WinMM joystick polling (joyGetPosEx / joyGetPos) so gas pedal won't move CJ on foot
+//   - Overrode on-foot CPad analog sticks with WASD only (prevents DirectInput pedals walking CJ backwards)
 //   - Camera locked behind car while driving (automatically unlocked in cutscenes)
 //   - While driving, allows Arrow keys, Y, N, Numpad, NumLock, and ESC; blocks all other keyboard inputs via WndProc + CPad clear
 //   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
+//   - FFB debug test hotkey default set to F8 (VK_F8)
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -91,6 +93,12 @@ namespace GTASA {
     static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x46;     // char 'F', 'R', '4' at +0x76
     static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x47;     // char 'P', 'D', 'E' at +0x77
 
+    // CControllerState analog stick offsets inside CPad::NewState (1.0 US, int16_t)
+    static constexpr size_t    PAD_LEFT_STICK_X       = 0x00;
+    static constexpr size_t    PAD_LEFT_STICK_Y       = 0x02;
+    static constexpr size_t    PAD_RIGHT_STICK_X      = 0x04;
+    static constexpr size_t    PAD_RIGHT_STICK_Y      = 0x06;
+
     // CControllerState D-pad offsets inside CPad::NewState (1.0 US, int16_t)
     static constexpr size_t    PAD_DPAD_UP            = 0x10;
     static constexpr size_t    PAD_DPAD_DOWN          = 0x12;
@@ -162,6 +170,22 @@ namespace GTASA {
         if (!pad0 || IsPausedOrInMenu()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
         memset(base, 0, 0x30);
+    }
+    static inline void OverrideOnFootWASD(void* pad0) {
+        if (!pad0 || IsPausedOrInMenu()) return;
+        auto* base = reinterpret_cast<uint8_t*>(pad0);
+
+        int16_t lx = 0;
+        int16_t ly = 0;
+        if (IsKeyDownVK('A')) lx -= 128;
+        if (IsKeyDownVK('D')) lx += 128;
+        if (IsKeyDownVK('W')) ly -= 128;
+        if (IsKeyDownVK('S')) ly += 128;
+
+        *reinterpret_cast<int16_t*>(base + PAD_LEFT_STICK_X)  = lx;
+        *reinterpret_cast<int16_t*>(base + PAD_LEFT_STICK_Y)  = ly;
+        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X) = 0;
+        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y) = 0;
     }
     static inline void* FindPlayerVehicle() {
         return reinterpret_cast<FindPlayerVeh_t>(ADDR_FIND_PLAYER_VEH)(-1, false);
@@ -351,7 +375,7 @@ struct Config {
     int   hudLeftOffsetX              = 315;
     int   hudLeftOffsetBottom         = 24;
 
-    int ffbTestHotkeyVK               = VK_F10;
+    int ffbTestHotkeyVK               = VK_F8;
 };
 
 static Config g_cfg;
@@ -520,7 +544,7 @@ static void LoadConfig() {
     g_cfg.hudLeftOffsetX        = ReadIniInt("HUD", "LeftOffsetX", 315);
     g_cfg.hudLeftOffsetBottom   = ReadIniInt("HUD", "LeftOffsetBottom", 24);
 
-    g_cfg.ffbTestHotkeyVK       = ReadIniInt("Debug", "FFBTestHotkeyVK", VK_F10);
+    g_cfg.ffbTestHotkeyVK       = ReadIniInt("Debug", "FFBTestHotkeyVK", VK_F8);
 }
 
 // ============================================================================
@@ -2244,8 +2268,8 @@ static void PollWheel() {
         g_state.rglSlider[1] = s_lastS1;
     } else {
         s_lastX = g_state.lX;
-        s_lastY = s_lastY;
-        s_lastRz = s_lastRz;
+        s_lastY = g_state.lY;
+        s_lastRz = g_state.lRz;
         s_lastS1 = g_state.rglSlider[1];
         s_hasValidAxisSample = true;
     }
@@ -2364,17 +2388,22 @@ static void __cdecl Hook_UpdatePads() {
     if (GTASA::IsPausedOrInMenu()) return;
 
     void* pad0 = GTASA::GetPad0();
-    if (pad0 && g_telemetry.inVehicle) {
-        if (g_cfg.blockKeyboardWhileDriving) {
-            GTASA::ClearPadDrivingInputs(pad0);
-        }
-        if (g_cfg.hopEnabled) {
-            DWORD now = GetTickCount();
-            bool hopUp    = IsButtonDown(g_cfg.btnHopUp)    || (now < g_hopUntilUp);
-            bool hopLeft  = IsButtonDown(g_cfg.btnHopLeft)  || (now < g_hopUntilLeft);
-            bool hopDown  = IsButtonDown(g_cfg.btnHopDown)  || (now < g_hopUntilDown);
-            bool hopRight = IsButtonDown(g_cfg.btnHopRight) || (now < g_hopUntilRight);
-            GTASA::SetPadDPad(pad0, hopUp, hopLeft, hopDown, hopRight);
+    if (pad0) {
+        if (g_telemetry.inVehicle) {
+            if (g_cfg.blockKeyboardWhileDriving) {
+                GTASA::ClearPadDrivingInputs(pad0);
+            }
+            if (g_cfg.hopEnabled) {
+                DWORD now = GetTickCount();
+                bool hopUp    = IsButtonDown(g_cfg.btnHopUp)    || (now < g_hopUntilUp);
+                bool hopLeft  = IsButtonDown(g_cfg.btnHopLeft)  || (now < g_hopUntilLeft);
+                bool hopDown  = IsButtonDown(g_cfg.btnHopDown)  || (now < g_hopUntilDown);
+                bool hopRight = IsButtonDown(g_cfg.btnHopRight) || (now < g_hopUntilRight);
+                GTASA::SetPadDPad(pad0, hopUp, hopLeft, hopDown, hopRight);
+            }
+        } else {
+            // Stop G27 DirectInput pedal/wheel axes from moving CJ on foot; WASD only
+            GTASA::OverrideOnFootWASD(pad0);
         }
     }
 }

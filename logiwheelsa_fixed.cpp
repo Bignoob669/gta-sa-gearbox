@@ -12,7 +12,7 @@
 //   - Blocked native WinMM joystick polling (joyGetPosEx / joyGetPos) so gas pedal won't move CJ on foot
 //   - Cleared PCTempJoyState (+0x90) & overrode on-foot CPad analog sticks with WASD only
 //   - CameraLock defaulted to false and fixed mode 53 (AIMWEAPON) -> 18 (BEHINDCAR)
-//   - While driving, allows Arrow keys, Y, N, Numpad, NumLock, and ESC; blocks all other keyboard inputs via WndProc + CPad clear
+//   - While driving, allows Arrow keys, Y, N, F (Exit), V (View), Numpad, NumLock, and ESC; blocks all other keyboard inputs via WndProc + CPad clear
 //   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
 //   - FFB debug test hotkey default set to F8 (VK_F8)
 // ============================================================================
@@ -93,17 +93,17 @@ namespace GTASA {
     static constexpr uintptr_t TRANS_DRIVE_TYPE       = 0x46;     // char 'F', 'R', '4' at +0x76
     static constexpr uintptr_t TRANS_ENGINE_TYPE      = 0x47;     // char 'P', 'D', 'E' at +0x77
 
-    // CControllerState analog stick offsets inside CPad::NewState (1.0 US, int16_t)
+    // CControllerState offsets inside CPad::NewState (1.0 US, int16_t)
     static constexpr size_t    PAD_LEFT_STICK_X       = 0x00;
     static constexpr size_t    PAD_LEFT_STICK_Y       = 0x02;
     static constexpr size_t    PAD_RIGHT_STICK_X      = 0x04;
     static constexpr size_t    PAD_RIGHT_STICK_Y      = 0x06;
-
-    // CControllerState D-pad offsets inside CPad::NewState (1.0 US, int16_t)
     static constexpr size_t    PAD_DPAD_UP            = 0x10;
     static constexpr size_t    PAD_DPAD_DOWN          = 0x12;
     static constexpr size_t    PAD_DPAD_LEFT          = 0x14;
     static constexpr size_t    PAD_DPAD_RIGHT         = 0x16;
+    static constexpr size_t    PAD_SELECT             = 0x1A; // Camera view (V)
+    static constexpr size_t    PAD_BUTTON_TRIANGLE    = 0x1E; // Exit vehicle (F)
 
     static constexpr uint32_t VEHICLE_AUTOMOBILE      = 0;
     static constexpr uint32_t VEHICLE_MTRUCK          = 1;
@@ -137,7 +137,7 @@ namespace GTASA {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
     static inline bool IsAllowedDrivingVK(WPARAM vk) {
-        if (vk == 'Y' || vk == 'N') return true;
+        if (vk == 'Y' || vk == 'N' || vk == 'F' || vk == 'V') return true;
         if (vk == VK_LEFT || vk == VK_UP || vk == VK_RIGHT || vk == VK_DOWN) return true;
         if (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) return true; // Numpad 0-9, *, +, -, ., /
         if (vk == VK_NUMLOCK) return true;
@@ -145,7 +145,7 @@ namespace GTASA {
         return false;
     }
     static inline bool IsAllowedDrivingKeyDown() {
-        if (IsKeyDownVK('Y') || IsKeyDownVK('N')) return true;
+        if (IsKeyDownVK('Y') || IsKeyDownVK('N') || IsKeyDownVK('F') || IsKeyDownVK('V')) return true;
         if (IsKeyDownVK(VK_LEFT) || IsKeyDownVK(VK_UP) ||
             IsKeyDownVK(VK_RIGHT) || IsKeyDownVK(VK_DOWN)) return true;
         for (int vk = VK_NUMPAD0; vk <= VK_DIVIDE; ++vk) {
@@ -169,7 +169,11 @@ namespace GTASA {
     static inline void ClearPadDrivingInputs(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
+        int16_t keepSelect   = *reinterpret_cast<int16_t*>(base + PAD_SELECT);
+        int16_t keepTriangle = *reinterpret_cast<int16_t*>(base + PAD_BUTTON_TRIANGLE);
         memset(base, 0, 0x30);
+        *reinterpret_cast<int16_t*>(base + PAD_SELECT)          = keepSelect;
+        *reinterpret_cast<int16_t*>(base + PAD_BUTTON_TRIANGLE) = keepTriangle;
     }
     static inline void OverrideOnFootWASD(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
@@ -2193,7 +2197,7 @@ static void TryHookD3D9() {
 }
 
 // ============================================================================
-// WndProc Keyboard Filter (blocks all keys except Y, N, Arrows, Numpad, ESC while driving)
+// WndProc Keyboard Filter (blocks all keys except Y, N, F, V, Arrows, Numpad, ESC while driving)
 // ============================================================================
 static WNDPROC orig_WndProc = nullptr;
 static HWND    g_hookedHwnd = nullptr;
@@ -2211,6 +2215,7 @@ static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             case WM_CHAR:
             case WM_SYSCHAR:
                 if (wp != 'y' && wp != 'Y' && wp != 'n' && wp != 'N' &&
+                    wp != 'f' && wp != 'F' && wp != 'v' && wp != 'V' &&
                     wp != 27 && !(wp >= '0' && wp <= '9') &&
                     wp != '+' && wp != '-' && wp != '*' && wp != '/' && wp != '.') {
                     return 0;
@@ -2468,14 +2473,14 @@ static bool __fastcall Hook_HornJustDown(void* thisPtr, void* /*edx*/) {
 static bool __fastcall Hook_GetExitVehicle(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
         if (g_cfg.btnEnterExit >= 0 && IsButtonDown(g_cfg.btnEnterExit)) return true;
-        return g_cfg.blockKeyboardWhileDriving ? false : orig_GetExitVehicle(thisPtr);
+        return orig_GetExitVehicle(thisPtr);
     }
     return orig_GetExitVehicle(thisPtr);
 }
 static bool __fastcall Hook_ExitVehicleJustDown(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
         if (g_cfg.btnEnterExit >= 0 && IsButtonJustPressed(g_cfg.btnEnterExit)) return true;
-        return g_cfg.blockKeyboardWhileDriving ? false : orig_ExitVehicleJustDown(thisPtr);
+        return orig_ExitVehicleJustDown(thisPtr);
     }
     return orig_ExitVehicleJustDown(thisPtr);
 }

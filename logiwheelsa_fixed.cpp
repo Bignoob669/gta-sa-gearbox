@@ -8,8 +8,8 @@
 //   - Simplified brakes into 1 unified heat/fade/melt value (g_brakeTempC)
 //   - 2nd-gear startup allowed with throttle; 3rd-6th gear bog & stall on launch
 //   - Stronger 4th-6th gear high-RPM pull so cars reach top speed cleanly
-//   - Menu/pause-safe CPad handling (preserves Arrow & Numpad navigation in-car)
-//   - Disables camera lock during cutscenes
+//   - Removed all camera lock/override settings and hooks from C++
+//   - While driving, blocks keyboard/pad driving/action inputs except Y and N
 //   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
 // ============================================================================
 
@@ -56,18 +56,13 @@ namespace GTASA {
     static constexpr uintptr_t ADDR_EXIT_VEH          = 0x5400D0; // __thiscall bool(void*)
     static constexpr uintptr_t ADDR_EXIT_VEH_JUSTDOWN = 0x540120; // __thiscall bool(void*)
 
-    static constexpr uintptr_t ADDR_THE_CAMERA        = 0xB6F028; // CCamera TheCamera
-    static constexpr uintptr_t ADDR_CAM_ACTIVE_IDX    = 0xB6F0B8; // CCamera.ActiveCam (uint8_t, 1.0 US)
-    static constexpr uintptr_t ADDR_CAM_WIDESCREEN    = 0xB6F994; // CCamera widescreen/fade flag (verify per build)
-    static constexpr uintptr_t ADDR_CAM_RESTORE       = 0x50B930; // CCamera::Restore() __thiscall
-    static constexpr uintptr_t ADDR_CAM_PROCESS       = 0x52B730; // CCamera::Process() __thiscall
-
     static constexpr uintptr_t ADDR_HWND_PS           = 0xC17054;
     static constexpr uintptr_t ADDR_D3D_HWND          = 0xC97C1C; // DirectX HWND copy
     static constexpr uintptr_t ADDR_D3D_DEVICE        = 0xC97C28; // IDirect3DDevice9**
     static constexpr uintptr_t ADDR_GAME_PAUSED       = 0xB7CB48;
     static constexpr uintptr_t ADDR_USER_PAUSED       = 0xB7CB49;
     static constexpr uintptr_t ADDR_MENU_ACTIVE       = 0xBA67A4;
+    static constexpr uintptr_t ADDR_CODE_ON_MISSION   = 0xA49FC4; // CTheScripts::bPlayerIsOnAMission (1.0 US)
 
     static constexpr uintptr_t VEH_MATRIX_PTR         = 0x14;
     static constexpr uintptr_t VEH_MOVE_SPEED         = 0x44;
@@ -102,7 +97,6 @@ namespace GTASA {
 
     using GetPad_t        = void* (__cdecl*)(int padNum);
     using FindPlayerVeh_t = void* (__cdecl*)(int playerId, bool bIncludeRemote);
-    using CamVoidFn_t     = void  (__thiscall*)(void* thisPtr);
 
     static inline void* GetPad0() {
         return reinterpret_cast<GetPad_t>(ADDR_CPAD_GETPAD)(0);
@@ -112,12 +106,16 @@ namespace GTASA {
                (*reinterpret_cast<uint8_t*>(ADDR_USER_PAUSED) != 0) ||
                (*reinterpret_cast<uint8_t*>(ADDR_MENU_ACTIVE) != 0);
     }
-    static inline void ClearCameraStickAxes(void* pad0) {
-        if (!pad0 || IsPausedOrInMenu()) return;
-        auto* sticks = reinterpret_cast<int16_t*>(pad0);
-        // Only clear right/camera stick axes; leave movement/menu navigation untouched
-        sticks[2] = 0;
-        sticks[3] = 0;
+    static inline bool IsMissionPromptActive() {
+        __try {
+            return *reinterpret_cast<uint8_t*>(ADDR_CODE_ON_MISSION) != 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+    static inline bool IsYNKeyDown() {
+        return ((GetAsyncKeyState('Y') & 0x8000) != 0) ||
+               ((GetAsyncKeyState('N') & 0x8000) != 0);
     }
     static inline void SetPadDPad(void* pad0, bool up, bool left, bool down, bool right) {
         if (!pad0 || IsPausedOrInMenu()) return;
@@ -132,6 +130,14 @@ namespace GTASA {
         writeIf(PAD_DPAD_DOWN,  down);
         writeIf(PAD_DPAD_RIGHT, right);
     }
+    static inline void ClearPadDrivingInputs(void* pad0) {
+        if (!pad0 || IsPausedOrInMenu()) return;
+        // Preserve Y/N mission/gang prompts while zeroing CPad::NewState controller axes/buttons
+        if (IsYNKeyDown() || IsMissionPromptActive()) return;
+        auto* base = reinterpret_cast<uint8_t*>(pad0);
+        // CControllerState is 0x30 bytes at offset 0 of CPad
+        memset(base, 0, 0x30);
+    }
     static inline void* FindPlayerVehicle() {
         return reinterpret_cast<FindPlayerVeh_t>(ADDR_FIND_PLAYER_VEH)(-1, false);
     }
@@ -139,20 +145,6 @@ namespace GTASA {
         if (!veh) return false;
         uint32_t sub = *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(veh) + VEH_SUBCLASS);
         return (sub == VEHICLE_AUTOMOBILE || sub == VEHICLE_MTRUCK);
-    }
-    static inline void RestoreCameraBehindVehicle() {
-        reinterpret_cast<CamVoidFn_t>(ADDR_CAM_RESTORE)(reinterpret_cast<void*>(ADDR_THE_CAMERA));
-    }
-    static inline bool IsCutsceneActive() {
-        __try {
-            uint8_t wide = *reinterpret_cast<uint8_t*>(ADDR_CAM_WIDESCREEN);
-            if (wide != 0) return true;
-            uint8_t activeCam = *reinterpret_cast<uint8_t*>(ADDR_CAM_ACTIVE_IDX);
-            if (activeCam > 2) return true;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
-        return false;
     }
     static inline IDirect3DDevice9* GetD3DDevice() {
         return *reinterpret_cast<IDirect3DDevice9**>(ADDR_D3D_DEVICE);
@@ -178,10 +170,6 @@ namespace GTASA {
         if (ctx.hwnd) return ctx.hwnd;
         return GetForegroundWindow();
     }
-    static inline bool IsDriveByLookHeld() {
-        return ((GetAsyncKeyState('Q') & 0x8000) != 0) ||
-               ((GetAsyncKeyState('E') & 0x8000) != 0);
-    }
 }
 
 // ============================================================================
@@ -190,10 +178,8 @@ namespace GTASA {
 struct WheelTelemetry {
     bool  deviceReady;
     bool  inVehicle;
-    bool  inCutscene;
     bool  engineOn;
     bool  engineStalled;
-    bool  camLockActive;
     char  driveType;
     float carMassKg;
     float steer;
@@ -269,7 +255,6 @@ struct Config {
     int btnFireNitro                  = 2;
     int btnEnterExit                  = -1;
     int btnHydraulics                 = 1;
-    int btnCamera                     = -1;
 
     // G27 D-pad hydraulic hop buttons: 16=Up, 17=Left, 18=Down, 19=Right
     bool hopEnabled                   = true;
@@ -283,9 +268,7 @@ struct Config {
     bool  directVehicleWrite          = true;
     bool  neutralBlocksThrottle       = true;
     bool  requireClutchForShift       = true;
-    bool  blockNativeJoystickAxes     = false; // Revoked by default so Arrow/Numpad/keyboard stay intact
-    bool  lockCarCamera               = true;
-    int   cameraLockToggleVK          = VK_F9;
+    bool  blockKeyboardWhileDriving   = true;
     int   btnGear1                    = 8;
     int   btnGear2                    = 9;
     int   btnGear3                    = 10;
@@ -398,8 +381,6 @@ static int ParseButtonToken(const std::string& tok, int defVal) {
     return atoi(tok.c_str());
 }
 
-static bool g_camLockActive = true;
-
 static void LoadConfig() {
     g_cfg.enabled               = ReadIniBool("General", "Enabled", true);
     g_cfg.log                   = ReadIniBool("General", "Log", true);
@@ -437,7 +418,6 @@ static void LoadConfig() {
     g_cfg.btnFireNitro          = ParseButtonToken(ReadIniStr("Buttons", "FireNitro", "2"), 2);
     g_cfg.btnEnterExit          = ParseButtonToken(ReadIniStr("Buttons", "EnterExit", "NONE"), -1);
     g_cfg.btnHydraulics         = ParseButtonToken(ReadIniStr("Buttons", "Hydraulics", "1"), 1);
-    g_cfg.btnCamera             = ParseButtonToken(ReadIniStr("Buttons", "Camera", "NONE"), -1);
 
     g_cfg.hopEnabled            = ReadIniBool("Hydraulics", "HopEnabled", true);
     g_cfg.btnHopUp              = ReadIniInt("Hydraulics", "HopUpButton", 16);
@@ -450,9 +430,7 @@ static void LoadConfig() {
     g_cfg.directVehicleWrite    = ReadIniBool("Gearbox", "DirectVehicleWrite", true);
     g_cfg.neutralBlocksThrottle = ReadIniBool("Gearbox", "NeutralBlocksThrottle", true);
     g_cfg.requireClutchForShift = ReadIniBool("Gearbox", "RequireClutch", true);
-    g_cfg.blockNativeJoystickAxes = ReadIniBool("Gearbox", "BlockNativeJoystickAxes", false);
-    g_cfg.lockCarCamera           = ReadIniBool("Gearbox", "LockCarCamera", true);
-    g_cfg.cameraLockToggleVK      = ReadIniInt("Gearbox", "CameraLockToggleVK", VK_F9);
+    g_cfg.blockKeyboardWhileDriving = ReadIniBool("Gearbox", "BlockKeyboardWhileDriving", true);
     g_cfg.btnGear1              = ReadIniInt("Gearbox", "Gear1Button", 8);
     g_cfg.btnGear2              = ReadIniInt("Gearbox", "Gear2Button", 9);
     g_cfg.btnGear3              = ReadIniInt("Gearbox", "Gear3Button", 10);
@@ -514,8 +492,6 @@ static void LoadConfig() {
     g_cfg.hudLeftOffsetBottom   = ReadIniInt("HUD", "LeftOffsetBottom", 24);
 
     g_cfg.ffbTestHotkeyVK       = ReadIniInt("Debug", "FFBTestHotkeyVK", VK_F10);
-
-    g_camLockActive = g_cfg.lockCarCamera;
 }
 
 // ============================================================================
@@ -535,7 +511,6 @@ static DWORD                g_lastAxisLog = 0;
 static bool                 g_ffbTestRunning = false;
 static DWORD                g_ffbTestStart   = 0;
 static bool                 g_prevTestKey    = false;
-static bool                 g_prevCamLockKey = false;
 
 // Hydraulic hop pulse state (16=Up, 17=Left, 18=Down, 19=Right)
 static DWORD                g_hopUntilUp     = 0;
@@ -1854,7 +1829,7 @@ static void DrawFilledCircle(IDirect3DDevice9* dev, float cx, float cy, float r,
 }
 
 static void RenderHUD(IDirect3DDevice9* dev) {
-    if (!g_cfg.hudEnabled || !g_telemetry.inVehicle || g_telemetry.inCutscene || GTASA::IsPausedOrInMenu()) return;
+    if (!g_cfg.hudEnabled || !g_telemetry.inVehicle || GTASA::IsPausedOrInMenu()) return;
     BuildSmoothFontAtlas(dev);
     BuildPoolBallTexture(dev);
 
@@ -2127,29 +2102,22 @@ static void TryHookD3D9() {
 }
 
 // ============================================================================
-// Wheel Polling & Camera Lock Toggle
+// Wheel Polling
 // ============================================================================
 static void PollWheel() {
     if (!g_cfg.enabled) return;
     TryHookD3D9();
 
     bool pausedNow = GTASA::IsPausedOrInMenu();
-    bool cutsceneNow = GTASA::IsCutsceneActive();
     static bool s_wasPaused = false;
-    static bool s_wasCutscene = false;
 
-    if ((s_wasPaused && !pausedNow) || (s_wasCutscene && !cutsceneNow)) {
+    if (s_wasPaused && !pausedNow) {
         memset(g_prevButtons, 0, sizeof(g_prevButtons));
-        g_prevCamLockKey = (GetAsyncKeyState(g_cfg.cameraLockToggleVK) & 0x8000) != 0;
-        g_prevTestKey    = (GetAsyncKeyState(g_cfg.ffbTestHotkeyVK) & 0x8000) != 0;
+        g_prevTestKey = (GetAsyncKeyState(g_cfg.ffbTestHotkeyVK) & 0x8000) != 0;
         if (g_wheel) g_wheel->Acquire();
-        LogMsg("Transition exit (pause=%d->%d, cutscene=%d->%d): wheel reacquired.",
-               s_wasPaused ? 1 : 0, pausedNow ? 1 : 0,
-               s_wasCutscene ? 1 : 0, cutsceneNow ? 1 : 0);
+        LogMsg("Pause exit: wheel reacquired.");
     }
     s_wasPaused = pausedNow;
-    s_wasCutscene = cutsceneNow;
-    g_telemetry.inCutscene = cutsceneNow;
 
     if (!g_wheel && !InitDirectInput()) return;
 
@@ -2200,16 +2168,6 @@ static void PollWheel() {
         ? NormalizePedal(g_cfg.clutchAxis, g_cfg.invertClutch, g_cfg.clutchDeadzone, 1.0f)
         : 0.0f;
 
-    if (!pausedNow && g_cfg.cameraLockToggleVK > 0) {
-        bool camKeyDown = (GetAsyncKeyState(g_cfg.cameraLockToggleVK) & 0x8000) != 0;
-        if (camKeyDown && !g_prevCamLockKey) {
-            g_camLockActive = !g_camLockActive;
-            LogMsg("Camera lock toggled -> %s", g_camLockActive ? "ON" : "OFF");
-        }
-        g_prevCamLockKey = camKeyDown;
-    }
-    g_telemetry.camLockActive = g_camLockActive && !cutsceneNow && !pausedNow;
-
     void* veh = GTASA::FindPlayerVehicle();
     bool isCar = GTASA::IsSupportedCar(veh);
     if (veh != g_lastAnyVehPtr) {
@@ -2220,7 +2178,7 @@ static void PollWheel() {
         }
     }
 
-    g_telemetry.inVehicle = (veh != nullptr) && isCar && !pausedNow && !cutsceneNow;
+    g_telemetry.inVehicle = (veh != nullptr) && isCar && !pausedNow;
 
     // G27 D-pad hydraulic hop pulses (16=Up, 17=Left, 18=Down, 19=Right)
     DWORD now = GetTickCount();
@@ -2236,11 +2194,6 @@ static void PollWheel() {
 
     UpdateGearboxAndVehicle(isCar ? veh : nullptr);
     UpdateFFB(g_telemetry.inVehicle, g_telemetry.speedKmh);
-
-    if (g_telemetry.inVehicle && g_cfg.btnCamera >= 0 && IsButtonJustPressed(g_cfg.btnCamera)) {
-        keybd_event('V', 0, 0, 0);
-        keybd_event('V', 0, KEYEVENTF_KEYUP, 0);
-    }
 
     if (g_cfg.logButtonEvents) {
         for (int i = 0; i < 32; ++i) {
@@ -2267,21 +2220,19 @@ static void PollWheel() {
 // ============================================================================
 // MinHook Detours
 // ============================================================================
-using UpdatePads_t    = void    (__cdecl*)();
-using PadAxisFn_t     = int16_t (__thiscall*)(void* thisPtr);
-using PadBoolFn_t     = bool    (__thiscall*)(void* thisPtr);
-using CameraProcess_t = void    (__thiscall*)(void* thisPtr);
+using UpdatePads_t = void    (__cdecl*)();
+using PadAxisFn_t  = int16_t (__thiscall*)(void* thisPtr);
+using PadBoolFn_t  = bool    (__thiscall*)(void* thisPtr);
 
-static UpdatePads_t    orig_UpdatePads          = nullptr;
-static PadAxisFn_t     orig_GetSteeringLR       = nullptr;
-static PadAxisFn_t     orig_GetAccelerate       = nullptr;
-static PadAxisFn_t     orig_GetBrake            = nullptr;
-static PadAxisFn_t     orig_GetHandBrake        = nullptr;
-static PadAxisFn_t     orig_GetHorn             = nullptr;
-static PadBoolFn_t     orig_HornJustDown        = nullptr;
-static PadBoolFn_t     orig_GetExitVehicle      = nullptr;
-static PadBoolFn_t     orig_ExitVehicleJustDown = nullptr;
-static CameraProcess_t orig_CameraProcess       = nullptr;
+static UpdatePads_t orig_UpdatePads          = nullptr;
+static PadAxisFn_t  orig_GetSteeringLR       = nullptr;
+static PadAxisFn_t  orig_GetAccelerate       = nullptr;
+static PadAxisFn_t  orig_GetBrake            = nullptr;
+static PadAxisFn_t  orig_GetHandBrake        = nullptr;
+static PadAxisFn_t  orig_GetHorn             = nullptr;
+static PadBoolFn_t  orig_HornJustDown        = nullptr;
+static PadBoolFn_t  orig_GetExitVehicle      = nullptr;
+static PadBoolFn_t  orig_ExitVehicleJustDown = nullptr;
 
 static void __cdecl Hook_UpdatePads() {
     orig_UpdatePads();
@@ -2290,8 +2241,11 @@ static void __cdecl Hook_UpdatePads() {
     if (GTASA::IsPausedOrInMenu()) return;
 
     void* pad0 = GTASA::GetPad0();
-    if (pad0) {
-        if (g_telemetry.inVehicle && g_cfg.hopEnabled) {
+    if (pad0 && g_telemetry.inVehicle) {
+        if (g_cfg.blockKeyboardWhileDriving) {
+            GTASA::ClearPadDrivingInputs(pad0);
+        }
+        if (g_cfg.hopEnabled) {
             DWORD now = GetTickCount();
             bool hopUp    = IsButtonDown(g_cfg.btnHopUp)    || (now < g_hopUntilUp);
             bool hopLeft  = IsButtonDown(g_cfg.btnHopLeft)  || (now < g_hopUntilLeft);
@@ -2299,79 +2253,70 @@ static void __cdecl Hook_UpdatePads() {
             bool hopRight = IsButtonDown(g_cfg.btnHopRight) || (now < g_hopUntilRight);
             GTASA::SetPadDPad(pad0, hopUp, hopLeft, hopDown, hopRight);
         }
-        if (g_camLockActive && g_telemetry.inVehicle && !g_telemetry.inCutscene && !GTASA::IsDriveByLookHeld()) {
-            GTASA::ClearCameraStickAxes(pad0);
-        }
     }
-}
-
-static void __fastcall Hook_CameraProcess(void* thisPtr, void* /*edx*/) {
-    if (!GTASA::IsPausedOrInMenu() && g_camLockActive && g_telemetry.inVehicle && !g_telemetry.inCutscene && !GTASA::IsDriveByLookHeld()) {
-        GTASA::ClearCameraStickAxes(GTASA::GetPad0());
-        GTASA::RestoreCameraBehindVehicle();
-    }
-    orig_CameraProcess(thisPtr);
 }
 
 static int16_t __fastcall Hook_GetSteeringLR(void* thisPtr, void* /*edx*/) {
-    int16_t gameVal = orig_GetSteeringLR(thisPtr);
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
-        int16_t wheelVal = static_cast<int16_t>(g_telemetry.steer * 128.0f);
-        if (abs(wheelVal) >= abs(gameVal)) return wheelVal;
+        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsYNKeyDown()) return 0;
+        return static_cast<int16_t>(g_telemetry.steer * 128.0f);
     }
-    return gameVal;
+    return orig_GetSteeringLR(thisPtr);
 }
 
 static int16_t __fastcall Hook_GetAccelerate(void* thisPtr, void* /*edx*/) {
-    int16_t gameVal = orig_GetAccelerate(thisPtr);
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
+        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsYNKeyDown()) return 0;
         float fwdGas = (g_telemetry.appliedGas > 0.0f) ? g_telemetry.appliedGas : 0.0f;
-        if (g_cfg.gearboxEnabled) return static_cast<int16_t>(fwdGas * 255.0f);
-        int16_t wheelVal = static_cast<int16_t>(fwdGas * 255.0f);
-        if (wheelVal >= gameVal) return wheelVal;
+        return static_cast<int16_t>(fwdGas * 255.0f);
     }
-    return gameVal;
+    return orig_GetAccelerate(thisPtr);
 }
 
 static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
-    int16_t gameVal = orig_GetBrake(thisPtr);
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
+        if (g_cfg.blockKeyboardWhileDriving && GTASA::IsYNKeyDown()) return 0;
         float brk = g_telemetry.appliedBrake;
         if (g_telemetry.appliedGas < 0.0f) brk = std::max(brk, -g_telemetry.appliedGas);
-        if (g_cfg.gearboxEnabled) return static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
-        int16_t wheelVal = static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
-        if (wheelVal >= gameVal) return wheelVal;
+        return static_cast<int16_t>(std::clamp(brk, 0.0f, 1.0f) * 255.0f);
     }
-    return gameVal;
+    return orig_GetBrake(thisPtr);
 }
 
 static int16_t __fastcall Hook_GetHandBrake(void* thisPtr, void* /*edx*/) {
-    int16_t gameVal = orig_GetHandBrake(thisPtr);
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
         if (g_cfg.btnHandbrake >= 0 && IsButtonDown(g_cfg.btnHandbrake)) return 255;
-        return gameVal;
+        return g_cfg.blockKeyboardWhileDriving ? 0 : orig_GetHandBrake(thisPtr);
     }
-    return gameVal;
+    return orig_GetHandBrake(thisPtr);
 }
 static int16_t __fastcall Hook_GetHorn(void* thisPtr, void* /*edx*/) {
-    int16_t gameVal = orig_GetHorn(thisPtr);
-    if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0() && IsButtonDown(g_cfg.btnHorn)) return 255;
-    return gameVal;
+    if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
+        if (g_cfg.btnHorn >= 0 && IsButtonDown(g_cfg.btnHorn)) return 255;
+        return g_cfg.blockKeyboardWhileDriving ? 0 : orig_GetHorn(thisPtr);
+    }
+    return orig_GetHorn(thisPtr);
 }
 static bool __fastcall Hook_HornJustDown(void* thisPtr, void* /*edx*/) {
-    bool gameVal = orig_HornJustDown(thisPtr);
-    if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0() && IsButtonJustPressed(g_cfg.btnHorn)) return true;
-    return gameVal;
+    if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
+        if (g_cfg.btnHorn >= 0 && IsButtonJustPressed(g_cfg.btnHorn)) return true;
+        return g_cfg.blockKeyboardWhileDriving ? false : orig_HornJustDown(thisPtr);
+    }
+    return orig_HornJustDown(thisPtr);
 }
 static bool __fastcall Hook_GetExitVehicle(void* thisPtr, void* /*edx*/) {
-    bool gameVal = orig_GetExitVehicle(thisPtr);
-    if (!GTASA::IsPausedOrInMenu() && thisPtr == GTASA::GetPad0() && IsButtonDown(g_cfg.btnEnterExit)) return true;
-    return gameVal;
+    if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
+        if (g_cfg.btnEnterExit >= 0 && IsButtonDown(g_cfg.btnEnterExit)) return true;
+        return g_cfg.blockKeyboardWhileDriving ? false : orig_GetExitVehicle(thisPtr);
+    }
+    return orig_GetExitVehicle(thisPtr);
 }
 static bool __fastcall Hook_ExitVehicleJustDown(void* thisPtr, void* /*edx*/) {
-    bool gameVal = orig_ExitVehicleJustDown(thisPtr);
-    if (!GTASA::IsPausedOrInMenu() && thisPtr == GTASA::GetPad0() && IsButtonJustPressed(g_cfg.btnEnterExit)) return true;
-    return gameVal;
+    if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
+        if (g_cfg.btnEnterExit >= 0 && IsButtonJustPressed(g_cfg.btnEnterExit)) return true;
+        return g_cfg.blockKeyboardWhileDriving ? false : orig_ExitVehicleJustDown(thisPtr);
+    }
+    return orig_ExitVehicleJustDown(thisPtr);
 }
 
 // ============================================================================
@@ -2400,7 +2345,6 @@ static void InstallHooks() {
     };
 
     addHook(GTASA::ADDR_UPDATE_PADS,       reinterpret_cast<LPVOID>(&Hook_UpdatePads),          reinterpret_cast<LPVOID*>(&orig_UpdatePads),         "CPad::UpdatePads");
-    addHook(GTASA::ADDR_CAM_PROCESS,       reinterpret_cast<LPVOID>(&Hook_CameraProcess),       reinterpret_cast<LPVOID*>(&orig_CameraProcess),      "CCamera::Process");
     addHook(GTASA::ADDR_STEER_LR,          reinterpret_cast<LPVOID>(&Hook_GetSteeringLR),       reinterpret_cast<LPVOID*>(&orig_GetSteeringLR),      "CPad::GetSteeringLeftRight");
     addHook(GTASA::ADDR_ACCEL,             reinterpret_cast<LPVOID>(&Hook_GetAccelerate),       reinterpret_cast<LPVOID*>(&orig_GetAccelerate),      "CPad::GetAccelerate");
     addHook(GTASA::ADDR_BRAKE,             reinterpret_cast<LPVOID>(&Hook_GetBrake),            reinterpret_cast<LPVOID*>(&orig_GetBrake),           "CPad::GetBrake");
@@ -2425,7 +2369,7 @@ static DWORD WINAPI InitThread(LPVOID hMod) {
     g_logPath = dir + "LogiWheelSA.log";
 
     LoadConfig();
-    LogMsg("=== LogiWheelSA (Twin Analog Dials + Real RPM + Hard CamLock + SurfaceFFB + G27 Hop) starting ===");
+    LogMsg("=== LogiWheelSA (Twin Analog Dials + Real RPM + SurfaceFFB + G27 Hop) starting ===");
     LogMsg("INI: %s", g_iniPath.c_str());
 
     if (!g_cfg.enabled) { LogMsg("Disabled via INI."); return 0; }

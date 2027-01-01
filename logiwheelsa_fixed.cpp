@@ -12,7 +12,7 @@
 //   - Blocked native WinMM joystick polling (joyGetPosEx / joyGetPos) so gas pedal won't move CJ on foot
 //   - Cleared PCTempJoyState (+0x90) & overrode on-foot CPad analog sticks with WASD only
 //   - CameraLock defaulted to false and fixed mode 53 (AIMWEAPON) -> 18 (BEHINDCAR)
-//   - While driving, allows Arrow keys, Y, N, F (Exit), V (View), H / CapsLock (Hydraulics), Numpad, NumLock, and ESC
+//   - While driving, allows Arrow keys, Space (Handbrake), Shift, Y, N, F (Exit), V (View), H / CapsLock (Hydraulics), Numpad, NumLock, and ESC
 //   - Fixed hydraulic hopping: ClearPadDrivingInputs now preserves RightStickX/Y, DPad, and ShockButtonR/L;
 //     G27 D-pad buttons 16/17/18/19 now drive both DPad and RightStickX/Y; btnHydraulics now drives ShockButtonR
 //   - FFB debug test hotkey default set to F8 (VK_F8)
@@ -99,6 +99,7 @@ namespace GTASA {
     static constexpr size_t    PAD_LEFT_STICK_Y       = 0x02;
     static constexpr size_t    PAD_RIGHT_STICK_X      = 0x04;
     static constexpr size_t    PAD_RIGHT_STICK_Y      = 0x06;
+    static constexpr size_t    PAD_RIGHT_SHOULDER_1   = 0x0C; // Handbrake (Space)
     static constexpr size_t    PAD_DPAD_UP            = 0x10;
     static constexpr size_t    PAD_DPAD_DOWN          = 0x12;
     static constexpr size_t    PAD_DPAD_LEFT          = 0x14;
@@ -142,6 +143,7 @@ namespace GTASA {
     static inline bool IsAllowedDrivingVK(WPARAM vk) {
         if (vk == 'Y' || vk == 'N' || vk == 'F' || vk == 'V' || vk == 'H') return true;
         if (vk == VK_CAPITAL) return true; // CapsLock (GTA SA PC hydraulics hop)
+        if (vk == VK_SPACE || vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return true;
         if (vk == VK_LEFT || vk == VK_UP || vk == VK_RIGHT || vk == VK_DOWN) return true;
         if (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) return true; // Numpad 0-9, *, +, -, ., /
         if (vk == VK_NUMLOCK) return true;
@@ -150,7 +152,9 @@ namespace GTASA {
     }
     static inline bool IsAllowedDrivingKeyDown() {
         if (IsKeyDownVK('Y') || IsKeyDownVK('N') || IsKeyDownVK('F') || IsKeyDownVK('V') ||
-            IsKeyDownVK('H') || IsKeyDownVK(VK_CAPITAL)) return true;
+            IsKeyDownVK('H') || IsKeyDownVK(VK_CAPITAL) ||
+            IsKeyDownVK(VK_SPACE) || IsKeyDownVK(VK_SHIFT) ||
+            IsKeyDownVK(VK_LSHIFT) || IsKeyDownVK(VK_RSHIFT)) return true;
         if (IsKeyDownVK(VK_LEFT) || IsKeyDownVK(VK_UP) ||
             IsKeyDownVK(VK_RIGHT) || IsKeyDownVK(VK_DOWN)) return true;
         for (int vk = VK_NUMPAD0; vk <= VK_DIVIDE; ++vk) {
@@ -193,6 +197,7 @@ namespace GTASA {
         // Preserve view/exit AND hydraulics/lowrider controls (RightStick, DPad, ShockL/R)
         int16_t keepRsX      = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X);
         int16_t keepRsY      = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y);
+        int16_t keepRSh1     = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_SHOULDER_1);
         int16_t keepUp       = *reinterpret_cast<int16_t*>(base + PAD_DPAD_UP);
         int16_t keepDown     = *reinterpret_cast<int16_t*>(base + PAD_DPAD_DOWN);
         int16_t keepLeft     = *reinterpret_cast<int16_t*>(base + PAD_DPAD_LEFT);
@@ -204,6 +209,7 @@ namespace GTASA {
         memset(base, 0, 0x30);
         *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X)   = keepRsX;
         *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y)   = keepRsY;
+        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_SHOULDER_1)= keepRSh1;
         *reinterpret_cast<int16_t*>(base + PAD_DPAD_UP)         = keepUp;
         *reinterpret_cast<int16_t*>(base + PAD_DPAD_DOWN)       = keepDown;
         *reinterpret_cast<int16_t*>(base + PAD_DPAD_LEFT)       = keepLeft;
@@ -2255,7 +2261,7 @@ static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             case WM_SYSCHAR:
                 if (wp != 'y' && wp != 'Y' && wp != 'n' && wp != 'N' &&
                     wp != 'f' && wp != 'F' && wp != 'v' && wp != 'V' &&
-                    wp != 'h' && wp != 'H' &&
+                    wp != 'h' && wp != 'H' && wp != ' ' &&
                     wp != 27 && !(wp >= '0' && wp <= '9') &&
                     wp != '+' && wp != '-' && wp != '*' && wp != '/' && wp != '.') {
                     return 0;
@@ -2497,6 +2503,7 @@ static int16_t __fastcall Hook_GetBrake(void* thisPtr, void* /*edx*/) {
 static int16_t __fastcall Hook_GetHandBrake(void* thisPtr, void* /*edx*/) {
     if (!GTASA::IsPausedOrInMenu() && g_telemetry.inVehicle && thisPtr == GTASA::GetPad0()) {
         if (g_cfg.btnHandbrake >= 0 && IsButtonDown(g_cfg.btnHandbrake)) return 255;
+        if (GTASA::IsKeyDownVK(VK_SPACE)) return 255;
         return g_cfg.blockKeyboardWhileDriving ? 0 : orig_GetHandBrake(thisPtr);
     }
     return orig_GetHandBrake(thisPtr);

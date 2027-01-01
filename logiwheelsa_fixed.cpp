@@ -12,8 +12,9 @@
 //   - Blocked native WinMM joystick polling (joyGetPosEx / joyGetPos) so gas pedal won't move CJ on foot
 //   - Cleared PCTempJoyState (+0x90) & overrode on-foot CPad analog sticks with WASD only
 //   - CameraLock defaulted to false and fixed mode 53 (AIMWEAPON) -> 18 (BEHINDCAR)
-//   - While driving, allows Arrow keys, Y, N, F (Exit), V (View), Numpad, NumLock, and ESC; blocks all other keyboard inputs via WndProc + CPad clear
-//   - G27 D-pad buttons 16/17/18/19 (Up/Left/Down/Right) hydraulic hop injection
+//   - While driving, allows Arrow keys, Y, N, F (Exit), V (View), H / CapsLock (Hydraulics), Numpad, NumLock, and ESC
+//   - Fixed hydraulic hopping: ClearPadDrivingInputs now preserves RightStickX/Y, DPad, and ShockButtonR/L;
+//     G27 D-pad buttons 16/17/18/19 now drive both DPad and RightStickX/Y; btnHydraulics now drives ShockButtonR
 //   - FFB debug test hotkey default set to F8 (VK_F8)
 // ============================================================================
 
@@ -104,6 +105,8 @@ namespace GTASA {
     static constexpr size_t    PAD_DPAD_RIGHT         = 0x16;
     static constexpr size_t    PAD_SELECT             = 0x1A; // Camera view (V)
     static constexpr size_t    PAD_BUTTON_TRIANGLE    = 0x1E; // Exit vehicle (F)
+    static constexpr size_t    PAD_SHOCK_BUTTON_L     = 0x24; // Horn / L3
+    static constexpr size_t    PAD_SHOCK_BUTTON_R     = 0x26; // Hydraulics hop / R3 (H / CapsLock)
 
     static constexpr uint32_t VEHICLE_AUTOMOBILE      = 0;
     static constexpr uint32_t VEHICLE_MTRUCK          = 1;
@@ -137,7 +140,8 @@ namespace GTASA {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
     static inline bool IsAllowedDrivingVK(WPARAM vk) {
-        if (vk == 'Y' || vk == 'N' || vk == 'F' || vk == 'V') return true;
+        if (vk == 'Y' || vk == 'N' || vk == 'F' || vk == 'V' || vk == 'H') return true;
+        if (vk == VK_CAPITAL) return true; // CapsLock (GTA SA PC hydraulics hop)
         if (vk == VK_LEFT || vk == VK_UP || vk == VK_RIGHT || vk == VK_DOWN) return true;
         if (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) return true; // Numpad 0-9, *, +, -, ., /
         if (vk == VK_NUMLOCK) return true;
@@ -145,7 +149,8 @@ namespace GTASA {
         return false;
     }
     static inline bool IsAllowedDrivingKeyDown() {
-        if (IsKeyDownVK('Y') || IsKeyDownVK('N') || IsKeyDownVK('F') || IsKeyDownVK('V')) return true;
+        if (IsKeyDownVK('Y') || IsKeyDownVK('N') || IsKeyDownVK('F') || IsKeyDownVK('V') ||
+            IsKeyDownVK('H') || IsKeyDownVK(VK_CAPITAL)) return true;
         if (IsKeyDownVK(VK_LEFT) || IsKeyDownVK(VK_UP) ||
             IsKeyDownVK(VK_RIGHT) || IsKeyDownVK(VK_DOWN)) return true;
         for (int vk = VK_NUMPAD0; vk <= VK_DIVIDE; ++vk) {
@@ -153,7 +158,7 @@ namespace GTASA {
         }
         return false;
     }
-    static inline void SetPadDPad(void* pad0, bool up, bool left, bool down, bool right) {
+    static inline void SetPadDPad(void* pad0, bool up, bool left, bool down, bool right, bool hopAll) {
         if (!pad0 || IsPausedOrInMenu()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
         auto writeIf = [&](size_t off, bool active) {
@@ -165,15 +170,48 @@ namespace GTASA {
         writeIf(PAD_DPAD_LEFT,  left);
         writeIf(PAD_DPAD_DOWN,  down);
         writeIf(PAD_DPAD_RIGHT, right);
+
+        // GTA SA PC directional hydraulics read RightStickX/Y (Numpad 4/6/8/2)
+        int16_t rsx = 0;
+        int16_t rsy = 0;
+        if (left)  rsx -= 128;
+        if (right) rsx += 128;
+        if (up)    rsy -= 128;
+        if (down)  rsy += 128;
+        if (rsx != 0) *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X) = rsx;
+        if (rsy != 0) *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y) = rsy;
+
+        // Full-car hydraulic hop (ShockButtonR = R3 / H / CapsLock)
+        if (hopAll) {
+            auto* shockR = reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_R);
+            if (*shockR < 255) *shockR = 255;
+        }
     }
     static inline void ClearPadDrivingInputs(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
+        // Preserve view/exit AND hydraulics/lowrider controls (RightStick, DPad, ShockL/R)
+        int16_t keepRsX      = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X);
+        int16_t keepRsY      = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y);
+        int16_t keepUp       = *reinterpret_cast<int16_t*>(base + PAD_DPAD_UP);
+        int16_t keepDown     = *reinterpret_cast<int16_t*>(base + PAD_DPAD_DOWN);
+        int16_t keepLeft     = *reinterpret_cast<int16_t*>(base + PAD_DPAD_LEFT);
+        int16_t keepRight    = *reinterpret_cast<int16_t*>(base + PAD_DPAD_RIGHT);
         int16_t keepSelect   = *reinterpret_cast<int16_t*>(base + PAD_SELECT);
         int16_t keepTriangle = *reinterpret_cast<int16_t*>(base + PAD_BUTTON_TRIANGLE);
+        int16_t keepShockL   = *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_L);
+        int16_t keepShockR   = *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_R);
         memset(base, 0, 0x30);
+        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X)   = keepRsX;
+        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y)   = keepRsY;
+        *reinterpret_cast<int16_t*>(base + PAD_DPAD_UP)         = keepUp;
+        *reinterpret_cast<int16_t*>(base + PAD_DPAD_DOWN)       = keepDown;
+        *reinterpret_cast<int16_t*>(base + PAD_DPAD_LEFT)       = keepLeft;
+        *reinterpret_cast<int16_t*>(base + PAD_DPAD_RIGHT)      = keepRight;
         *reinterpret_cast<int16_t*>(base + PAD_SELECT)          = keepSelect;
         *reinterpret_cast<int16_t*>(base + PAD_BUTTON_TRIANGLE) = keepTriangle;
+        *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_L)  = keepShockL;
+        *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_R)  = keepShockR;
     }
     static inline void OverrideOnFootWASD(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
@@ -578,11 +616,12 @@ static bool                 g_ffbTestRunning = false;
 static DWORD                g_ffbTestStart   = 0;
 static bool                 g_prevTestKey    = false;
 
-// Hydraulic hop pulse state (16=Up, 17=Left, 18=Down, 19=Right)
+// Hydraulic hop pulse state (16=Up, 17=Left, 18=Down, 19=Right, btnHydraulics=All)
 static DWORD                g_hopUntilUp     = 0;
 static DWORD                g_hopUntilLeft   = 0;
 static DWORD                g_hopUntilDown   = 0;
 static DWORD                g_hopUntilRight  = 0;
+static DWORD                g_hopUntilAll    = 0;
 
 static void ReleaseFFB() {
     if (g_fxSpring)   { g_fxSpring->Release();   g_fxSpring   = nullptr; }
@@ -2197,7 +2236,7 @@ static void TryHookD3D9() {
 }
 
 // ============================================================================
-// WndProc Keyboard Filter (blocks all keys except Y, N, F, V, Arrows, Numpad, ESC while driving)
+// WndProc Keyboard Filter (blocks all keys except Y, N, F, V, H, CapsLock, Arrows, Numpad, ESC while driving)
 // ============================================================================
 static WNDPROC orig_WndProc = nullptr;
 static HWND    g_hookedHwnd = nullptr;
@@ -2216,6 +2255,7 @@ static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             case WM_SYSCHAR:
                 if (wp != 'y' && wp != 'Y' && wp != 'n' && wp != 'N' &&
                     wp != 'f' && wp != 'F' && wp != 'v' && wp != 'V' &&
+                    wp != 'h' && wp != 'H' &&
                     wp != 27 && !(wp >= '0' && wp <= '9') &&
                     wp != '+' && wp != '-' && wp != '*' && wp != '/' && wp != '.') {
                     return 0;
@@ -2327,16 +2367,20 @@ static void PollWheel() {
         g_telemetry.clutch   = 0.0f;
     }
 
-    // G27 D-pad hydraulic hop pulses (16=Up, 17=Left, 18=Down, 19=Right)
+    // G27 D-pad hydraulic hop pulses (16=Up, 17=Left, 18=Down, 19=Right) + full-car hop (btnHydraulics)
     DWORD now = GetTickCount();
     if (g_telemetry.inVehicle && g_cfg.hopEnabled) {
         DWORD pulseEnd = now + static_cast<DWORD>(g_cfg.hopPulseMs);
-        if (IsButtonJustPressed(g_cfg.btnHopUp))    { g_hopUntilUp    = pulseEnd; LogMsg("HOP UP (btn %d)", g_cfg.btnHopUp); }
-        if (IsButtonJustPressed(g_cfg.btnHopLeft))  { g_hopUntilLeft  = pulseEnd; LogMsg("HOP LEFT (btn %d)", g_cfg.btnHopLeft); }
-        if (IsButtonJustPressed(g_cfg.btnHopDown))  { g_hopUntilDown  = pulseEnd; LogMsg("HOP DOWN (btn %d)", g_cfg.btnHopDown); }
-        if (IsButtonJustPressed(g_cfg.btnHopRight)) { g_hopUntilRight = pulseEnd; LogMsg("HOP RIGHT (btn %d)", g_cfg.btnHopRight); }
+        if (IsButtonJustPressed(g_cfg.btnHopUp))      { g_hopUntilUp    = pulseEnd; LogMsg("HOP UP (btn %d)", g_cfg.btnHopUp); }
+        if (IsButtonJustPressed(g_cfg.btnHopLeft))    { g_hopUntilLeft  = pulseEnd; LogMsg("HOP LEFT (btn %d)", g_cfg.btnHopLeft); }
+        if (IsButtonJustPressed(g_cfg.btnHopDown))    { g_hopUntilDown  = pulseEnd; LogMsg("HOP DOWN (btn %d)", g_cfg.btnHopDown); }
+        if (IsButtonJustPressed(g_cfg.btnHopRight))   { g_hopUntilRight = pulseEnd; LogMsg("HOP RIGHT (btn %d)", g_cfg.btnHopRight); }
+        if (g_cfg.btnHydraulics >= 0 && IsButtonJustPressed(g_cfg.btnHydraulics)) {
+            g_hopUntilAll = pulseEnd;
+            LogMsg("HOP ALL (btn %d)", g_cfg.btnHydraulics);
+        }
     } else {
-        g_hopUntilUp = g_hopUntilLeft = g_hopUntilDown = g_hopUntilRight = 0;
+        g_hopUntilUp = g_hopUntilLeft = g_hopUntilDown = g_hopUntilRight = g_hopUntilAll = 0;
     }
 
     UpdateGearboxAndVehicle(isCar ? veh : nullptr);
@@ -2416,7 +2460,8 @@ static void __cdecl Hook_UpdatePads() {
                 bool hopLeft  = IsButtonDown(g_cfg.btnHopLeft)  || (now < g_hopUntilLeft);
                 bool hopDown  = IsButtonDown(g_cfg.btnHopDown)  || (now < g_hopUntilDown);
                 bool hopRight = IsButtonDown(g_cfg.btnHopRight) || (now < g_hopUntilRight);
-                GTASA::SetPadDPad(pad0, hopUp, hopLeft, hopDown, hopRight);
+                bool hopAll   = (g_cfg.btnHydraulics >= 0 && IsButtonDown(g_cfg.btnHydraulics)) || (now < g_hopUntilAll);
+                GTASA::SetPadDPad(pad0, hopUp, hopLeft, hopDown, hopRight, hopAll);
             }
         } else {
             // Stop G27 DirectInput pedal/wheel axes from moving CJ on foot; WASD only

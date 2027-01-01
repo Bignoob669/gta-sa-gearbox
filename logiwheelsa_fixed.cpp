@@ -99,13 +99,20 @@ namespace GTASA {
     static constexpr size_t    PAD_LEFT_STICK_Y       = 0x02;
     static constexpr size_t    PAD_RIGHT_STICK_X      = 0x04;
     static constexpr size_t    PAD_RIGHT_STICK_Y      = 0x06;
+    static constexpr size_t    PAD_LEFT_SHOULDER_1    = 0x08;
+    static constexpr size_t    PAD_LEFT_SHOULDER_2    = 0x0A;
     static constexpr size_t    PAD_RIGHT_SHOULDER_1   = 0x0C; // Handbrake (Space)
+    static constexpr size_t    PAD_RIGHT_SHOULDER_2   = 0x0E;
     static constexpr size_t    PAD_DPAD_UP            = 0x10;
     static constexpr size_t    PAD_DPAD_DOWN          = 0x12;
     static constexpr size_t    PAD_DPAD_LEFT          = 0x14;
     static constexpr size_t    PAD_DPAD_RIGHT         = 0x16;
+    static constexpr size_t    PAD_START              = 0x18;
     static constexpr size_t    PAD_SELECT             = 0x1A; // Camera view (V)
+    static constexpr size_t    PAD_BUTTON_SQUARE      = 0x1C; // Cancel / Back / Brake
     static constexpr size_t    PAD_BUTTON_TRIANGLE    = 0x1E; // Exit vehicle (F)
+    static constexpr size_t    PAD_BUTTON_CROSS       = 0x20; // Confirm / Accept / Sprint
+    static constexpr size_t    PAD_BUTTON_CIRCLE      = 0x22; // Secondary action / Fire
     static constexpr size_t    PAD_SHOCK_BUTTON_L     = 0x24; // Horn / L3
     static constexpr size_t    PAD_SHOCK_BUTTON_R     = 0x26; // Hydraulics hop / R3 (H / CapsLock)
 
@@ -144,6 +151,7 @@ namespace GTASA {
         if (vk == 'Y' || vk == 'N' || vk == 'F' || vk == 'V' || vk == 'H') return true;
         if (vk == VK_CAPITAL) return true; // CapsLock (GTA SA PC hydraulics hop)
         if (vk == VK_SPACE || vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return true;
+        if (vk == VK_RETURN || vk == VK_BACK || vk == VK_TAB) return true; // Confirm / cancel prompts (e.g. Lowrider bets)
         if (vk == VK_LEFT || vk == VK_UP || vk == VK_RIGHT || vk == VK_DOWN) return true;
         if (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) return true; // Numpad 0-9, *, +, -, ., /
         if (vk == VK_NUMLOCK) return true;
@@ -154,7 +162,8 @@ namespace GTASA {
         if (IsKeyDownVK('Y') || IsKeyDownVK('N') || IsKeyDownVK('F') || IsKeyDownVK('V') ||
             IsKeyDownVK('H') || IsKeyDownVK(VK_CAPITAL) ||
             IsKeyDownVK(VK_SPACE) || IsKeyDownVK(VK_SHIFT) ||
-            IsKeyDownVK(VK_LSHIFT) || IsKeyDownVK(VK_RSHIFT)) return true;
+            IsKeyDownVK(VK_LSHIFT) || IsKeyDownVK(VK_RSHIFT) ||
+            IsKeyDownVK(VK_RETURN) || IsKeyDownVK(VK_BACK) || IsKeyDownVK(VK_TAB)) return true;
         if (IsKeyDownVK(VK_LEFT) || IsKeyDownVK(VK_UP) ||
             IsKeyDownVK(VK_RIGHT) || IsKeyDownVK(VK_DOWN)) return true;
         for (int vk = VK_NUMPAD0; vk <= VK_DIVIDE; ++vk) {
@@ -194,30 +203,10 @@ namespace GTASA {
     static inline void ClearPadDrivingInputs(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
         auto* base = reinterpret_cast<uint8_t*>(pad0);
-        // Preserve view/exit AND hydraulics/lowrider controls (RightStick, DPad, ShockL/R)
-        int16_t keepRsX      = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X);
-        int16_t keepRsY      = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y);
-        int16_t keepRSh1     = *reinterpret_cast<int16_t*>(base + PAD_RIGHT_SHOULDER_1);
-        int16_t keepUp       = *reinterpret_cast<int16_t*>(base + PAD_DPAD_UP);
-        int16_t keepDown     = *reinterpret_cast<int16_t*>(base + PAD_DPAD_DOWN);
-        int16_t keepLeft     = *reinterpret_cast<int16_t*>(base + PAD_DPAD_LEFT);
-        int16_t keepRight    = *reinterpret_cast<int16_t*>(base + PAD_DPAD_RIGHT);
-        int16_t keepSelect   = *reinterpret_cast<int16_t*>(base + PAD_SELECT);
-        int16_t keepTriangle = *reinterpret_cast<int16_t*>(base + PAD_BUTTON_TRIANGLE);
-        int16_t keepShockL   = *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_L);
-        int16_t keepShockR   = *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_R);
-        memset(base, 0, 0x30);
-        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_X)   = keepRsX;
-        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_STICK_Y)   = keepRsY;
-        *reinterpret_cast<int16_t*>(base + PAD_RIGHT_SHOULDER_1)= keepRSh1;
-        *reinterpret_cast<int16_t*>(base + PAD_DPAD_UP)         = keepUp;
-        *reinterpret_cast<int16_t*>(base + PAD_DPAD_DOWN)       = keepDown;
-        *reinterpret_cast<int16_t*>(base + PAD_DPAD_LEFT)       = keepLeft;
-        *reinterpret_cast<int16_t*>(base + PAD_DPAD_RIGHT)      = keepRight;
-        *reinterpret_cast<int16_t*>(base + PAD_SELECT)          = keepSelect;
-        *reinterpret_cast<int16_t*>(base + PAD_BUTTON_TRIANGLE) = keepTriangle;
-        *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_L)  = keepShockL;
-        *reinterpret_cast<int16_t*>(base + PAD_SHOCK_BUTTON_R)  = keepShockR;
+        // Zero only driving stick axes (LeftStickX/Y) so menus, prompts, bets,
+        // and hydraulics (RightStick, DPad, Cross/Square/Circle/Triangle, ShockL/R) keep working.
+        *reinterpret_cast<int16_t*>(base + PAD_LEFT_STICK_X) = 0;
+        *reinterpret_cast<int16_t*>(base + PAD_LEFT_STICK_Y) = 0;
     }
     static inline void OverrideOnFootWASD(void* pad0) {
         if (!pad0 || IsPausedOrInMenu()) return;
@@ -621,6 +610,7 @@ static DWORD                g_lastAxisLog = 0;
 static bool                 g_ffbTestRunning = false;
 static DWORD                g_ffbTestStart   = 0;
 static bool                 g_prevTestKey    = false;
+static bool                 g_prevKbdToggle  = false;
 
 // Hydraulic hop pulse state (16=Up, 17=Left, 18=Down, 19=Right, btnHydraulics=All)
 static DWORD                g_hopUntilUp     = 0;
@@ -2261,7 +2251,7 @@ static LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             case WM_SYSCHAR:
                 if (wp != 'y' && wp != 'Y' && wp != 'n' && wp != 'N' &&
                     wp != 'f' && wp != 'F' && wp != 'v' && wp != 'V' &&
-                    wp != 'h' && wp != 'H' && wp != ' ' &&
+                    wp != 'h' && wp != 'H' && wp != ' ' && wp != '\r' && wp != '\b' && wp != '\t' &&
                     wp != 27 && !(wp >= '0' && wp <= '9') &&
                     wp != '+' && wp != '-' && wp != '*' && wp != '/' && wp != '.') {
                     return 0;
@@ -2290,6 +2280,12 @@ static void TryHookWndProc() {
 // ============================================================================
 static void PollWheel() {
     if (!g_cfg.enabled) return;
+    bool kbdToggleDown = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+    if (kbdToggleDown && !g_prevKbdToggle) {
+        g_cfg.blockKeyboardWhileDriving = !g_cfg.blockKeyboardWhileDriving;
+        LogMsg("Keyboard block while driving toggled -> %s (F7)", g_cfg.blockKeyboardWhileDriving ? "ON" : "OFF");
+    }
+    g_prevKbdToggle = kbdToggleDown;
     TryHookD3D9();
     TryHookWndProc();
 
